@@ -33,9 +33,6 @@ import math
 import os
 from pathlib import Path
 
-# BTSv2 is a small model; keep it on CPU (OSPool oracle jobs request no GPU).
-os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
-
 csv.field_size_limit(10**9)
 
 # SkyPortal filter name -> ZTF band; only ZTF g/r/i have an Oracle bandpass.
@@ -413,6 +410,8 @@ def _build_batch(rows, payload, torch, work_dir="."):
 
 
 def run_from_skyportal_inputs(payload: dict, resource_id: str = "obj", work_dir: str = ".") -> dict:
+    # BTSv2 is a small model; keep it on CPU (OSPool oracle jobs request no GPU).
+    os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
     # Prefer the BOOM alert light curve the model was trained on (staged alongside
     # the metadata); fall back to SkyPortal photometry when it isn't available.
     prv = _load_alert(work_dir).get("prv_candidates")
