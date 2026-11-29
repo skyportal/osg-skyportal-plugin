@@ -4,7 +4,11 @@
     "/cvmfs/singularity.opensciencegrid.org/michaelwcoughlin/ngsf:latest",
     "docker://michaelwcoughlin/ngsf"
   ],
-  "spectrum_index": {"type": "number"},
+  "spectrum_index": {
+    "type": "number",
+    "title": "Spectrum row",
+    "description": "Leave blank to fit the most recent spectrum. A number selects one row of the source's spectra, 0 the first and -1 the last. It is not the spectrum ID."
+  },
   "instrument": ["", "NGPS", "GHTS"],
   "n_results": {"type": "number", "default": 3},
   "mask_telluric": {
