@@ -33,9 +33,6 @@ import math
 import os
 from pathlib import Path
 
-# BTSv2 is a small model; keep it on CPU (OSPool oracle jobs request no GPU).
-os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
-
 csv.field_size_limit(10**9)
 
 # SkyPortal filter name -> ZTF band; only ZTF g/r/i have an Oracle bandpass.
@@ -58,6 +55,8 @@ ORACLE_FLAG = -9
 # ZTF band -> postage-stamp channel; the reference cutout goes in the last
 # detection's band, matching the BOOM path (oracle_support).
 BAND_TO_CHANNEL = {"g": 0, "r": 1, "i": 2}
+
+NO_DETECTIONS = "no ZTF g/r/i detections in payload for ORACLE"
 
 # Reference cutout staged into the sandbox by the listener (gzipped FITS bytes).
 CUTOUT_FILE = "oracle_cutout.fits.gz"
@@ -413,6 +412,8 @@ def _build_batch(rows, payload, torch, work_dir="."):
 
 
 def run_from_skyportal_inputs(payload: dict, resource_id: str = "obj", work_dir: str = ".") -> dict:
+    # BTSv2 is a small model; keep it on CPU (OSPool oracle jobs request no GPU).
+    os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
     # Prefer the BOOM alert light curve the model was trained on (staged alongside
     # the metadata); fall back to SkyPortal photometry when it isn't available.
     prv = _load_alert(work_dir).get("prv_candidates")
@@ -422,7 +423,7 @@ def run_from_skyportal_inputs(payload: dict, resource_id: str = "obj", work_dir:
         rows = photometry_rows(payload)
         lc_source = "skyportal LC"
     if not rows:
-        return {"status": "failure", "message": "no ZTF g/r/i detections in payload for ORACLE"}
+        return {"status": "failure", "message": NO_DETECTIONS}
 
     import torch
 

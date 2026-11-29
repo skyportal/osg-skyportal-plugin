@@ -22,8 +22,7 @@ import base64
 import json
 from pathlib import Path
 
-# Must match oracle_bridge.CUTOUT_FILE / ALERT_FILE (kept local to avoid importing
-# the bridge, and its CUDA env side effect, into the listener).
+# Must match oracle_bridge.CUTOUT_FILE / ALERT_FILE.
 CUTOUT_FILE = "oracle_cutout.fits.gz"
 # The full BOOM alert candidate (sky, fwhm, diffmaglim, chinr, sharpnr, PS1 mags,
 # ...): the metadata the model was trained on, which SkyPortal annotations lack.
