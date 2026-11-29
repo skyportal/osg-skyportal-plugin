@@ -1009,6 +1009,22 @@ def _insufficient_data_reason(item: dict) -> str | None:
             import jax_snana_bridge
 
             return jax_snana_bridge.insufficient_data_reason(inputs)
+        if wrapper == "flare":
+            import flare_bridge
+
+            try:
+                flare_bridge.photometry_rows(inputs)
+            except ValueError as e:
+                return str(e)
+            return None
+        if wrapper == "oracle":
+            import oracle_bridge
+
+            # The BOOM light curve staged at submit only exists for ZTF objects.
+            resource_id = str(item.get("resource_id") or "")
+            if not resource_id.startswith("ZTF") and not oracle_bridge.photometry_rows(inputs):
+                return oracle_bridge.NO_DETECTIONS
+            return None
         if wrapper in ("ngsf", "snid"):
             spectra = inputs.get("spectra")
             rows = spectra.strip().splitlines()[1:] if isinstance(spectra, str) else spectra

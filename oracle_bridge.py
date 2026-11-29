@@ -56,6 +56,8 @@ ORACLE_FLAG = -9
 # detection's band, matching the BOOM path (oracle_support).
 BAND_TO_CHANNEL = {"g": 0, "r": 1, "i": 2}
 
+NO_DETECTIONS = "no ZTF g/r/i detections in payload for ORACLE"
+
 # Reference cutout staged into the sandbox by the listener (gzipped FITS bytes).
 CUTOUT_FILE = "oracle_cutout.fits.gz"
 # Full BOOM alert metadata staged by the listener (candidate + cross_matches);
@@ -421,7 +423,7 @@ def run_from_skyportal_inputs(payload: dict, resource_id: str = "obj", work_dir:
         rows = photometry_rows(payload)
         lc_source = "skyportal LC"
     if not rows:
-        return {"status": "failure", "message": "no ZTF g/r/i detections in payload for ORACLE"}
+        return {"status": "failure", "message": NO_DETECTIONS}
 
     import torch
 
