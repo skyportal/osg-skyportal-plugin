@@ -7,6 +7,10 @@ a period search (Conditional Entropy by default; AOV / Lomb-Scargle optional)
 over the detrended light curve and returns the best period, a phase-folded plot,
 and a ``period`` annotation so the source page can fold on it.
 
+``algorithm=dense_nights`` searches each night with >=15 detections on its own
+(per-band offsets and a trend fitted with a multiband Fourier series) and only
+confirms a period that repeats on two nights.
+
 Asteroid notes:
 - Apparent magnitude carries a slow trend from changing observing geometry
   (helio/geo distance, phase angle). When a predicted/ephemeris magnitude is in
@@ -22,6 +26,7 @@ Asteroid notes:
 
 from __future__ import annotations
 
+import math
 import tempfile
 from pathlib import Path
 
@@ -150,8 +155,248 @@ def _finder(algorithm: str):
     return periodfind.ConditionalEntropy(n_phase=10, n_mag=10), "conditional_entropy"
 
 
+_NIGHT_GAP_DAYS = 0.25
+_MIN_NIGHT_POINTS = 15
+_MAX_FREQ = 2000.0
+
+
+def _night_groups(mjd):
+    order = np.argsort(mjd)
+    groups = np.split(order, np.where(np.diff(mjd[order]) > _NIGHT_GAP_DAYS)[0] + 1)
+    return [g for g in groups if len(g) >= _MIN_NIGHT_POINTS]
+
+
+def _offsets_basis(t, labels, trend_groups):
+    """Per-label offsets plus a quadratic trend per group of points."""
+    cols = [(labels == k).astype(float) for k in np.unique(labels)]
+    for g in np.unique(trend_groups):
+        sel = trend_groups == g
+        if np.ptp(t[sel]) > 0:
+            u = np.where(sel, (t - t[sel].mean()) / np.ptp(t[sel]), 0.0)
+            cols += [u, u**2]
+    return np.stack(cols, axis=1)
+
+
+def _fit_offsets(B, y, w):
+    sw = np.sqrt(w)
+    return y - B @ np.linalg.lstsq(B * sw[:, None], y * sw, rcond=None)[0]
+
+
+def _harmonic_fit(t, B, y, w, freqs, nterms):
+    """Weighted chi2 and coefficients of offsets + Fourier series at each frequency."""
+    nk = B.shape[1] + 2 * nterms
+    chi, beta = np.empty(len(freqs)), np.empty((len(freqs), nk))
+    for s in range(0, len(freqs), 256):
+        f = freqs[s : s + 256]
+        cols = [np.broadcast_to(B[None, :, j], (len(f), len(t))) for j in range(B.shape[1])]
+        for h in range(1, nterms + 1):
+            ph = 2 * np.pi * h * f[:, None] * t[None, :]
+            cols += [np.cos(ph), np.sin(ph)]
+        X = np.stack(cols, axis=2)
+        XtW = X * w[None, :, None]
+        A = np.einsum("fnk,fnl->fkl", XtW, X) + 1e-10 * np.eye(nk)
+        b = np.linalg.solve(A, np.einsum("fnk,n->fk", XtW, y)[..., None])[..., 0]
+        chi[s : s + 256] = np.sum(w * (y - np.einsum("fnk,fk->fn", X, b)) ** 2, axis=1)
+        beta[s : s + 256] = b
+    return chi, beta
+
+
+def _baluev_fap(z, t, fmax):
+    n = len(t)
+    nh, nk = n - 1, n - 3
+    teff = np.sqrt(4 * np.pi * np.var(t))
+    g = np.sqrt(2 / nh) * np.exp(math.lgamma(nh / 2) - math.lgamma((nh - 1) / 2))
+    tau = g * fmax * teff * (1 - z) ** (0.5 * (nk - 1)) * np.sqrt(0.5 * nh * z)
+    return float(1 - (1 - (1 - z) ** (0.5 * (n - 3))) * np.exp(-tau))
+
+
+def _clean_night(t, mag, err, band):
+    """Keep bands with >=5 points and clip outliers against per-band offsets plus a trend."""
+    keep = np.isin(band, [b for b in np.unique(band) if (band == b).sum() >= 5])
+    t, mag, err, band = t[keep], mag[keep], err[keep], band[keep]
+    for _ in range(2):
+        if len(t) < _MIN_NIGHT_POINTS:
+            return None
+        w = 1 / (err**2 + 0.01**2)
+        r = _fit_offsets(_offsets_basis(t, band, np.zeros(len(t))), mag, w)
+        dev = np.abs(r - np.median(r))
+        keep = dev < max(5 * 1.4826 * np.median(dev), 4 * np.median(err))
+        t, mag, err, band = t[keep], mag[keep], err[keep], band[keep]
+    return (t, mag, err, band) if len(t) >= _MIN_NIGHT_POINTS else None
+
+
+def _search_night(mjd, mag, err, band):
+    cleaned = _clean_night(mjd, mag, err, band)
+    if cleaned is None:
+        return None
+    mjd, mag, err, band = cleaned
+    t = mjd - mjd.min()
+    span, dt = np.ptp(t), np.median(np.diff(np.sort(t)))
+    fmin, fmax = 2 / max(span, 1e-6), min(0.5 / max(dt, 1e-6), _MAX_FREQ)
+    if span * 24 < 0.33 or fmax <= fmin:
+        return None
+    w = 1 / (err**2 + 0.01**2)
+    B = _offsets_basis(t, band, np.zeros(len(t)))
+    chi0 = float(np.sum(w * _fit_offsets(B, mag, w) ** 2))
+    freqs = np.arange(fmin, fmax, 0.1 / span)
+    power = 1 - _harmonic_fit(t, B, mag, w, freqs, 1)[0] / chi0
+    i = int(np.argmax(power))
+    frot = freqs[i] / 2
+    beta = _harmonic_fit(t, B, mag, w, np.array([frot]), 2)[1][0]
+    nb = B.shape[1]
+    model = sum(
+        beta[nb + 2 * h] * np.cos(2 * np.pi * (h + 1) * frot * t)
+        + beta[nb + 2 * h + 1] * np.sin(2 * np.pi * (h + 1) * frot * t)
+        for h in range(2)
+    )
+    return {
+        "data": (mjd, mag, err, band),
+        "period": 1 / frot,
+        "span": span,
+        "amp": float(np.percentile(model, 97.5) - np.percentile(model, 2.5)),
+        "fap": _baluev_fap(float(np.clip(power[i], 1e-12, 1 - 1e-12)), t, fmax),
+        "cover": len(np.unique(((t * frot) % 1 * 20).astype(int))) / 20,
+        "near_nyquist": bool(freqs[i] > 0.8 * fmax),
+        "med_err": float(np.median(err)),
+    }
+
+
+def _night_passes(r):
+    return (
+        r["fap"] < 1e-5
+        and r["amp"] >= max(0.1, 4 * r["med_err"])
+        and r["cover"] >= 0.8
+        and not r["near_nyquist"]
+        and r["span"] >= 1.5 * r["period"]
+    )
+
+
+def _joint_fit(nights, p0):
+    """Refine the period on the agreeing nights with per-night, per-band offsets."""
+    mjd = np.concatenate([r["data"][0] for r in nights])
+    mag = np.concatenate([r["data"][1] for r in nights])
+    err = np.concatenate([r["data"][2] for r in nights])
+    band = np.concatenate([r["data"][3] for r in nights])
+    night = np.concatenate([np.full(len(r["data"][0]), k) for k, r in enumerate(nights)])
+    t = mjd - mjd.min()
+    w = 1 / (err**2 + 0.01**2)
+    B = _offsets_basis(t, np.char.add(night.astype(str), band.astype(str)), night)
+    step = min(0.0005, 0.1 / max(np.ptp(t), 1e-6))
+    freqs = np.arange(1 / (1.08 * p0), 1 / (0.92 * p0), step)
+    chi, beta = _harmonic_fit(t, B, mag, w, freqs, 3)
+    i = int(np.argmin(chi))
+    red = float(chi[i]) / max(1, len(t) - B.shape[1] - 6)
+    ok = freqs[chi - chi[i] < max(1.0, red)]
+    period = 1 / freqs[i]
+    period_err = max((1 / ok.min() - 1 / ok.max()) / 2, step * period**2)
+    nb = B.shape[1]
+    resid = mag - B @ beta[i][:nb]
+    grid = np.linspace(0, 1, 400)
+    curve = sum(
+        beta[i][nb + 2 * h] * np.cos(2 * np.pi * (h + 1) * grid)
+        + beta[i][nb + 2 * h + 1] * np.sin(2 * np.pi * (h + 1) * grid)
+        for h in range(3)
+    )
+    fold = ((t / period) % 1, resid, err, band, grid, curve)
+    return period, period_err, float(np.ptp(curve)), fold
+
+
+def _dense_fold_plot(fold, period, status, resource_id):
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except Exception:
+        return None
+
+    phase, resid, err, band, grid, curve = fold
+    fig, ax = plt.subplots(figsize=(7, 5))
+    for b in np.unique(band):
+        sel = band == b
+        ax.errorbar(phase[sel], resid[sel], err[sel], fmt="o", ms=3, alpha=0.7, label=str(b))
+    ax.plot(grid, curve, "k-")
+    ax.invert_yaxis()
+    ax.set_xlabel("rotational phase")
+    ax.set_ylabel("relative mag")
+    ax.set_title(f"{resource_id}  P_rot={period * 1440:.2f} min  ({status})")
+    ax.legend(fontsize=8)
+    out = Path(tempfile.gettempdir()) / f"periodfind_{resource_id}.png"
+    fig.savefig(out, dpi=110, bbox_inches="tight")
+    plt.close(fig)
+    return out
+
+
+def _dense_night_search(mjd, mag, err, band, resource_id):
+    """Search each dense night on its own and keep periods that repeat on two nights."""
+    nights = [
+        r
+        for idx in _night_groups(mjd)
+        if (r := _search_night(mjd[idx], mag[idx], err[idx], band[idx])) is not None
+    ]
+    good = [r for r in nights if _night_passes(r)]
+    agree = max(
+        ([b for b in good if abs(b["period"] / a["period"] - 1) < 0.03] for a in good),
+        key=len,
+        default=[],
+    )
+    if len(agree) >= 2:
+        status = "confirmed"
+    elif good:
+        status = "single_night" if len(good) == 1 else "inconsistent"
+        agree = [min(good, key=lambda r: r["fap"])]
+    else:
+        return {
+            "status": "success",
+            "message": f"No significant period in {len(nights)} dense nights",
+            "results": {"period_status": "none", "n_dense_nights": len(nights)},
+            "annotations": [
+                {
+                    "origin": "periodfind",
+                    "data": {"period_algorithm": "dense_nights", "period_status": "none"},
+                }
+            ],
+        }
+
+    p0 = float(np.median([r["period"] for r in agree]))
+    period, period_err, amp, fold = _joint_fit(agree, p0)
+    return {
+        "status": "success",
+        "message": f"P={period * 1440:.2f} min ({status}, {len(agree)} nights)",
+        "results": {
+            "period_status": status,
+            "period_days": period,
+            "period_minutes": period * 1440,
+            "period_err_minutes": period_err * 1440,
+            "amplitude_mag": amp,
+            "fap_best": min(r["fap"] for r in agree),
+            "n_dense_nights": len(nights),
+            "n_nights_agree": len(agree),
+        },
+        "annotations": [
+            {
+                "origin": "periodfind",
+                "data": {
+                    "period": period,
+                    "period_algorithm": "dense_nights",
+                    "period_status": status,
+                    "period_nights": len(agree),
+                    "period_amplitude": amp,
+                },
+            }
+        ],
+        "plot_file": str(p) if (p := _dense_fold_plot(fold, period, status, resource_id)) else None,
+    }
+
+
 def insufficient_data_reason(payload: dict) -> str | None:
     """Why no period search can run on this payload, or None."""
+    params = payload.get("analysis_parameters") or {}
+    if str(params.get("algorithm", "")).lower() == "dense_nights":
+        mjd = _parse_photometry(payload)[0]
+        if not _night_groups(mjd):
+            return f"Need a night with >={_MIN_NIGHT_POINTS} detections for a period."
+        return None
     n = count_detections(payload)
     return f"Need >=10 detections for a period; have {n}." if n < 10 else None
 
@@ -162,6 +407,8 @@ def run_from_skyportal_inputs(inputs: dict, resource_id: str = "obj") -> dict:
     if reason:
         return {"status": "failure", "message": reason}
     mjd, mag, err, band, pred = _parse_photometry(inputs)
+    if str(params.get("algorithm", "")).lower() == "dense_nights":
+        return _dense_night_search(mjd, mag, err, band, resource_id)
 
     cc = str(params.get("color_correct", "true")).strip().lower() not in ("false", "0", "no")
     resid, detrend_method = _detrend(mag, band, pred, color_correct=cc)
