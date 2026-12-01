@@ -69,6 +69,12 @@ _BAND_MAP: dict[str, str] = {
     "ps1::z": "z",
     "atlasc": "c",
     "atlaso": "o",
+    # jax-bandflux 1.0.0 (the redback-jax image) has no LSST bandpasses.
+    "lsstu": "bessellux",
+    "lsstg": "g",
+    "lsstr": "r",
+    "lssti": "i",
+    "lsstz": "z",
 }
 
 
