@@ -531,11 +531,12 @@ def _stage_wrapper_job(
 
     # flare: optionally stage its external context from BOOM so the worker runs the
     # context block offline instead of fetching MAST/Data Lab live (opt-in via
-    # flare.use_boom_context). Non-fatal; absent -> live fetch.
+    # flare.use_boom_context), and the BOOM record for the rare-class score (opt-in
+    # via flare.use_boom_rare). Non-fatal; absent -> live fetch, no rare score.
     if wrapper == "flare":
         import flare_staging
 
-        transfer += [str(p) for p in flare_staging.stage_context(cfg, inputs, job_dir, log=log)]
+        transfer += [str(p) for p in flare_staging.stage(cfg, inputs, job_dir, log=log)]
 
     # Cross-job JAX compile cache: ship a shared pre-warmed cache dir in so repeat
     # fits reuse compiled kernels. Fiesta-only (periodfind doesn't use JAX).
@@ -892,7 +893,7 @@ def submit_jobs_batch(cfg: dict, items: list[dict]) -> list[tuple[int, int]]:
         elif wrapper == "flare":
             import flare_staging
 
-            staged = flare_staging.stage_context(cfg, it.get("inputs") or {}, job_dir, log=log)
+            staged = flare_staging.stage(cfg, it.get("inputs") or {}, job_dir, log=log)
             if staged:
                 extra_files = "".join("," + str(p) for p in staged)
         osdf_url = (out_prefix.rstrip("/") + f"/{cluster_uuid}.json") if out_prefix else ""
@@ -1752,7 +1753,7 @@ class AnalysisHandler(tornado.web.RequestHandler):
         # alma/oracle/fleet/flare stage before submitting with network I/O (alma
         # downloads products; oracle/fleet/flare fetch data from BOOM), which can
         # exceed SkyPortal's 30s request timeout if awaited here, so they answer
-        # now too. (flare only stages when flare.use_boom_context is set.)
+        # now too. (flare only stages when flare.use_boom_context / use_boom_rare is set.)
         wrapper_name = _wrapper_of(item)
         if _batchable(self.cfg, wrapper_name) or wrapper_name in (
             "alma",

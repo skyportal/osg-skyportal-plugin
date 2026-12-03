@@ -25,6 +25,8 @@ csv.field_size_limit(10**9)
 # BOOM context staged by the listener (flare_staging); turns FLARE's context block
 # offline when present. Absent -> FLARE fetches it live, as before.
 CONTEXT_FILE = "flare_context.json"
+# BOOM record staged by the listener for flare.rare; present -> rare score on.
+ALERT_FILE = "flare_alert.json"
 
 # ZTF filter names -> fid (g=1, r=2, i=3), the order flare.fetch.to_events expects. Only ZTF
 # photometry is passed: FLARE is trained on ZTF detections, and the photometry that other
@@ -141,9 +143,9 @@ FLARE_TO_TAXONOMY = {
 FLARE_ORIGIN = "FLARE"
 
 
-def _load_context(work_dir: str) -> dict:
-    """The BOOM context staged by the listener (flare_staging), or {} if absent."""
-    path = os.path.join(work_dir, CONTEXT_FILE)
+def _load_context(work_dir: str, name: str = CONTEXT_FILE) -> dict:
+    """A JSON file staged by the listener (flare_staging), or {} if absent."""
+    path = os.path.join(work_dir, name)
     if not os.path.exists(path):
         return {}
     try:
@@ -163,6 +165,12 @@ def run_from_skyportal_inputs(payload: dict, resource_id: str = "obj", work_dir:
     ctx = _load_context(work_dir)
     if ctx:
         params["context_data"] = ctx
+    # BOOM record staged by the listener -> rare-class score (flare.rare), unless
+    # the request turns it off with rare=false.
+    rec = _load_context(work_dir, ALERT_FILE)
+    if rec:
+        params["alert_data"] = rec
+        params.setdefault("rare", True)
     # Keep the job deterministic: the rule verdict only. The LLM triage layer is
     # the flare_triage MCP tool, so every assistant call stays server-side.
     params["agent"] = False

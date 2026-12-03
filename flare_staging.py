@@ -26,6 +26,8 @@ from pathlib import Path
 
 # Must match flare_bridge.CONTEXT_FILE (kept local to avoid importing the bridge).
 CONTEXT_FILE = "flare_context.json"
+# The BOOM record flare.rare scores; must match flare_bridge.ALERT_FILE.
+ALERT_FILE = "flare_alert.json"
 SURVEY = "ZTF"
 
 _DB_INITED = False
@@ -61,6 +63,22 @@ def _photoz(cross_matches: dict) -> dict:
     if ned and ned.get("z") is not None:
         return {"z_phot": ned.get("z")}
     return {}
+
+
+AUX_FIELDS = ("prv_candidates", "prv_nondetections", "fp_hists", "cross_matches")
+
+
+def alert_record(latest: dict, aux: dict) -> dict:
+    """The record flare.rare reads, from the newest alert and the aux document."""
+    return {
+        "candid": latest.get("candid") or latest.get("_id"),
+        "candidate": latest.get("candidate") or {},
+        "properties": latest.get("properties") or {},
+        "prv_candidates": aux.get("prv_candidates") or [],
+        "prv_nondetections": aux.get("prv_nondetections") or [],
+        "fp_hists": aux.get("fp_hists") or [],
+        "cross_matches": aux.get("cross_matches") or {},
+    }
 
 
 def stage_context(cfg: dict, inputs: dict, job_dir: Path, log=print) -> list[Path]:
@@ -137,3 +155,94 @@ def stage_context(cfg: dict, inputs: dict, job_dir: Path, log=print) -> list[Pat
     except Exception as e:  # noqa: BLE001 — staging is optional; the job runs live
         log(f"flare staging: fetch failed for {obj_id}: {e!r}")
         return []
+
+
+def stage_alert(cfg: dict, inputs: dict, job_dir: Path, log=print) -> list[Path]:
+    """Stage the BOOM record flare.rare scores (latest candidate, alert history,
+    non-detections, forced photometry, cross-matches); [] if disabled/unavailable.
+    Opt-in via ``flare.use_boom_rare``: the worker cannot reach BOOM."""
+    if not (cfg.get("flare") or {}).get("use_boom_rare"):
+        return []
+
+    obj = inputs.get("obj") or {}
+    obj_id = obj.get("id") or inputs.get("resource_id")
+    if not obj_id:
+        log("flare staging: no obj id in inputs; no alert record staged")
+        return []
+
+    job_dir = Path(job_dir)
+    try:
+        import sqlalchemy as sa
+
+        _ensure_db()
+        from baselayer.app.models import DBSession
+        from skyportal.broker_apis import boom as boom_api
+        from skyportal.broker_apis.interface import survey_permissions
+        from skyportal.models import Broker, Group, Source
+
+        from oracle_staging import _latest_alert
+
+        with DBSession() as session:
+            broker = session.scalars(
+                sa.select(Broker)
+                .where(Broker.broker_classname == "BOOMBROKER", Broker.active.is_(True))
+                .order_by(Broker.default_alert_search.desc(), Broker.id)
+            ).first()
+            if broker is None:
+                log("flare staging: no active BOOM broker; no alert record staged")
+                return []
+
+            # Same scope as oracle: only alerts the source's own groups can see.
+            groups = (
+                session.scalars(
+                    sa.select(Group)
+                    .join(Source, Source.group_id == Group.id)
+                    .where(Source.obj_id == obj_id)
+                )
+                .unique()
+                .all()
+            )
+            permissions = survey_permissions([s for g in groups for s in g.streams])
+            latest = _latest_alert(
+                broker.broker_class.query_alerts(
+                    broker, session, objectId=obj_id, permissions=permissions
+                )
+            )
+            if latest is None:
+                log(f"flare staging: no accessible BOOM alert for {obj_id}; nothing staged")
+                return []
+
+            res = boom_api._request(
+                broker,
+                "POST",
+                "queries/find",
+                json={
+                    "catalog_name": f"{SURVEY}_alerts_aux",
+                    "filter": {"_id": {"$in": [obj_id]}},
+                    "projection": {k: 1 for k in AUX_FIELDS},
+                },
+            )
+            docs = res.get("data") if isinstance(res, dict) else res
+            if isinstance(docs, dict):
+                docs = docs.get("data", docs)
+            aux = (docs or [{}])[0] if isinstance(docs, list) and docs else {}
+
+            record = alert_record(latest, aux)
+            if not record["prv_candidates"]:
+                log(f"flare staging: no BOOM alert history for {obj_id}; nothing staged")
+                return []
+            out = job_dir / ALERT_FILE
+            out.write_text(json.dumps(record))
+            log(
+                f"flare staging: staged alert record for {obj_id} "
+                f"({len(record['prv_candidates'])} prv_candidates)"
+            )
+            return [out]
+    except Exception as e:  # noqa: BLE001 — staging is optional; the job runs without it
+        log(f"flare staging: alert fetch failed for {obj_id}: {e!r}")
+        return []
+
+
+def stage(cfg: dict, inputs: dict, job_dir: Path, log=print) -> list[Path]:
+    """Everything a FLARE job may ship: the context and the alert record."""
+    return stage_context(cfg, inputs, job_dir, log=log) + stage_alert(cfg, inputs, job_dir, log=log)
