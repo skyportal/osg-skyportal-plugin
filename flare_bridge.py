@@ -158,8 +158,9 @@ def run_from_skyportal_inputs(payload: dict, resource_id: str = "obj", work_dir:
     from flare.skyportal import analyze  # in the FLARE image
 
     params = _params(payload)
-    # Skip FLARE's matplotlib PNG; SkyPortal renders the returned results natively.
-    params.setdefault("plot", False)
+    # FLARE's card PNG (light curve, forecast, class history, false-alarm rate) goes to
+    # the analysis page; a request can turn it off with plot=false.
+    params.setdefault("plot", True)
     # BOOM context staged by the listener -> FLARE runs its context block offline
     # (no MAST/Data Lab fetch on the worker). Absent -> FLARE fetches it live.
     ctx = _load_context(work_dir)
