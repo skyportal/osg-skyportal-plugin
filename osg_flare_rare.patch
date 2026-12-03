@@ -1,0 +1,296 @@
+diff --git a/config.yaml.defaults b/config.yaml.defaults
+index 08c393c..092a415 100644
+--- a/config.yaml.defaults
++++ b/config.yaml.defaults
+@@ -190,6 +190,10 @@ services:
+                     # offline, instead of fetching MAST/Data Lab live. false (default)
+                     # keeps the live fetch. See flare_staging.py.
+                     use_boom_context: false
++                    # true => also stage the BOOM record of the object (alert history,
++                    # non-detections, forced photometry, cross-matches) so the worker
++                    # adds the rare-class score of flare.rare. false (default): no score.
++                    use_boom_rare: false
+                 # Per-job scratch dir (inputs.json, etc.). Created on demand.
+                 staging_dir: staging
+                 auth:
+diff --git a/flare_bridge.py b/flare_bridge.py
+index 5fbaaec..e1d6f38 100644
+--- a/flare_bridge.py
++++ b/flare_bridge.py
+@@ -25,6 +25,8 @@ csv.field_size_limit(10**9)
+ # BOOM context staged by the listener (flare_staging); turns FLARE's context block
+ # offline when present. Absent -> FLARE fetches it live, as before.
+ CONTEXT_FILE = "flare_context.json"
++# BOOM record staged by the listener for flare.rare; present -> rare score on.
++ALERT_FILE = "flare_alert.json"
+ 
+ # ZTF filter names -> fid (g=1, r=2, i=3), the order flare.fetch.to_events expects. Only ZTF
+ # photometry is passed: FLARE is trained on ZTF detections, and the photometry that other
+@@ -141,9 +143,9 @@ FLARE_TO_TAXONOMY = {
+ FLARE_ORIGIN = "FLARE"
+ 
+ 
+-def _load_context(work_dir: str) -> dict:
+-    """The BOOM context staged by the listener (flare_staging), or {} if absent."""
+-    path = os.path.join(work_dir, CONTEXT_FILE)
++def _load_context(work_dir: str, name: str = CONTEXT_FILE) -> dict:
++    """A JSON file staged by the listener (flare_staging), or {} if absent."""
++    path = os.path.join(work_dir, name)
+     if not os.path.exists(path):
+         return {}
+     try:
+@@ -163,6 +165,12 @@ def run_from_skyportal_inputs(payload: dict, resource_id: str = "obj", work_dir:
+     ctx = _load_context(work_dir)
+     if ctx:
+         params["context_data"] = ctx
++    # BOOM record staged by the listener -> rare-class score (flare.rare), unless
++    # the request turns it off with rare=false.
++    rec = _load_context(work_dir, ALERT_FILE)
++    if rec:
++        params["alert_data"] = rec
++        params.setdefault("rare", True)
+     # Keep the job deterministic: the rule verdict only. The LLM triage layer is
+     # the flare_triage MCP tool, so every assistant call stays server-side.
+     params["agent"] = False
+diff --git a/flare_staging.py b/flare_staging.py
+index 5860795..e030145 100644
+--- a/flare_staging.py
++++ b/flare_staging.py
+@@ -26,6 +26,8 @@ from pathlib import Path
+ 
+ # Must match flare_bridge.CONTEXT_FILE (kept local to avoid importing the bridge).
+ CONTEXT_FILE = "flare_context.json"
++# The BOOM record flare.rare scores; must match flare_bridge.ALERT_FILE.
++ALERT_FILE = "flare_alert.json"
+ SURVEY = "ZTF"
+ 
+ _DB_INITED = False
+@@ -63,6 +65,22 @@ def _photoz(cross_matches: dict) -> dict:
+     return {}
+ 
+ 
++AUX_FIELDS = ("prv_candidates", "prv_nondetections", "fp_hists", "cross_matches")
++
++
++def alert_record(latest: dict, aux: dict) -> dict:
++    """The record flare.rare reads, from the newest alert and the aux document."""
++    return {
++        "candid": latest.get("candid") or latest.get("_id"),
++        "candidate": latest.get("candidate") or {},
++        "properties": latest.get("properties") or {},
++        "prv_candidates": aux.get("prv_candidates") or [],
++        "prv_nondetections": aux.get("prv_nondetections") or [],
++        "fp_hists": aux.get("fp_hists") or [],
++        "cross_matches": aux.get("cross_matches") or {},
++    }
++
++
+ def stage_context(cfg: dict, inputs: dict, job_dir: Path, log=print) -> list[Path]:
+     """Stage FLARE context from BOOM; return [path] ([] if disabled/unavailable)."""
+     if not (cfg.get("flare") or {}).get("use_boom_context"):
+@@ -137,3 +155,94 @@ def stage_context(cfg: dict, inputs: dict, job_dir: Path, log=print) -> list[Pat
+     except Exception as e:  # noqa: BLE001 — staging is optional; the job runs live
+         log(f"flare staging: fetch failed for {obj_id}: {e!r}")
+         return []
++
++
++def stage_alert(cfg: dict, inputs: dict, job_dir: Path, log=print) -> list[Path]:
++    """Stage the BOOM record flare.rare scores (latest candidate, alert history,
++    non-detections, forced photometry, cross-matches); [] if disabled/unavailable.
++    Opt-in via ``flare.use_boom_rare``: the worker cannot reach BOOM."""
++    if not (cfg.get("flare") or {}).get("use_boom_rare"):
++        return []
++
++    obj = inputs.get("obj") or {}
++    obj_id = obj.get("id") or inputs.get("resource_id")
++    if not obj_id:
++        log("flare staging: no obj id in inputs; no alert record staged")
++        return []
++
++    job_dir = Path(job_dir)
++    try:
++        import sqlalchemy as sa
++
++        _ensure_db()
++        from baselayer.app.models import DBSession
++        from skyportal.broker_apis import boom as boom_api
++        from skyportal.broker_apis.interface import survey_permissions
++        from skyportal.models import Broker, Group, Source
++
++        from oracle_staging import _latest_alert
++
++        with DBSession() as session:
++            broker = session.scalars(
++                sa.select(Broker)
++                .where(Broker.broker_classname == "BOOMBROKER", Broker.active.is_(True))
++                .order_by(Broker.default_alert_search.desc(), Broker.id)
++            ).first()
++            if broker is None:
++                log("flare staging: no active BOOM broker; no alert record staged")
++                return []
++
++            # Same scope as oracle: only alerts the source's own groups can see.
++            groups = (
++                session.scalars(
++                    sa.select(Group)
++                    .join(Source, Source.group_id == Group.id)
++                    .where(Source.obj_id == obj_id)
++                )
++                .unique()
++                .all()
++            )
++            permissions = survey_permissions([s for g in groups for s in g.streams])
++            latest = _latest_alert(
++                broker.broker_class.query_alerts(
++                    broker, session, objectId=obj_id, permissions=permissions
++                )
++            )
++            if latest is None:
++                log(f"flare staging: no accessible BOOM alert for {obj_id}; nothing staged")
++                return []
++
++            res = boom_api._request(
++                broker,
++                "POST",
++                "queries/find",
++                json={
++                    "catalog_name": f"{SURVEY}_alerts_aux",
++                    "filter": {"_id": {"$in": [obj_id]}},
++                    "projection": {k: 1 for k in AUX_FIELDS},
++                },
++            )
++            docs = res.get("data") if isinstance(res, dict) else res
++            if isinstance(docs, dict):
++                docs = docs.get("data", docs)
++            aux = (docs or [{}])[0] if isinstance(docs, list) and docs else {}
++
++            record = alert_record(latest, aux)
++            if not record["prv_candidates"]:
++                log(f"flare staging: no BOOM alert history for {obj_id}; nothing staged")
++                return []
++            out = job_dir / ALERT_FILE
++            out.write_text(json.dumps(record))
++            log(
++                f"flare staging: staged alert record for {obj_id} "
++                f"({len(record['prv_candidates'])} prv_candidates)"
++            )
++            return [out]
++    except Exception as e:  # noqa: BLE001 — staging is optional; the job runs without it
++        log(f"flare staging: alert fetch failed for {obj_id}: {e!r}")
++        return []
++
++
++def stage(cfg: dict, inputs: dict, job_dir: Path, log=print) -> list[Path]:
++    """Everything a FLARE job may ship: the context and the alert record."""
++    return stage_context(cfg, inputs, job_dir, log=log) + stage_alert(cfg, inputs, job_dir, log=log)
+diff --git a/main.py b/main.py
+index d129878..f9c71bf 100644
+--- a/main.py
++++ b/main.py
+@@ -531,11 +531,12 @@ def _stage_wrapper_job(
+ 
+     # flare: optionally stage its external context from BOOM so the worker runs the
+     # context block offline instead of fetching MAST/Data Lab live (opt-in via
+-    # flare.use_boom_context). Non-fatal; absent -> live fetch.
++    # flare.use_boom_context), and the BOOM record for the rare-class score (opt-in
++    # via flare.use_boom_rare). Non-fatal; absent -> live fetch, no rare score.
+     if wrapper == "flare":
+         import flare_staging
+ 
+-        transfer += [str(p) for p in flare_staging.stage_context(cfg, inputs, job_dir, log=log)]
++        transfer += [str(p) for p in flare_staging.stage(cfg, inputs, job_dir, log=log)]
+ 
+     # Cross-job JAX compile cache: ship a shared pre-warmed cache dir in so repeat
+     # fits reuse compiled kernels. Fiesta-only (periodfind doesn't use JAX).
+@@ -892,7 +893,7 @@ def submit_jobs_batch(cfg: dict, items: list[dict]) -> list[tuple[int, int]]:
+         elif wrapper == "flare":
+             import flare_staging
+ 
+-            staged = flare_staging.stage_context(cfg, it.get("inputs") or {}, job_dir, log=log)
++            staged = flare_staging.stage(cfg, it.get("inputs") or {}, job_dir, log=log)
+             if staged:
+                 extra_files = "".join("," + str(p) for p in staged)
+         osdf_url = (out_prefix.rstrip("/") + f"/{cluster_uuid}.json") if out_prefix else ""
+@@ -1752,7 +1753,7 @@ class AnalysisHandler(tornado.web.RequestHandler):
+         # alma/oracle/fleet/flare stage before submitting with network I/O (alma
+         # downloads products; oracle/fleet/flare fetch data from BOOM), which can
+         # exceed SkyPortal's 30s request timeout if awaited here, so they answer
+-        # now too. (flare only stages when flare.use_boom_context is set.)
++        # now too. (flare only stages when flare.use_boom_context / use_boom_rare is set.)
+         wrapper_name = _wrapper_of(item)
+         if _batchable(self.cfg, wrapper_name) or wrapper_name in (
+             "alma",
+diff --git a/tests/test_flare_bridge.py b/tests/test_flare_bridge.py
+index 9b8f933..83b632e 100644
+--- a/tests/test_flare_bridge.py
++++ b/tests/test_flare_bridge.py
+@@ -4,6 +4,7 @@ the parameter passthrough (the science is tested in flare's own suite)."""
+ 
+ import csv
+ import io
++import json
+ 
+ import pytest
+ 
+@@ -197,3 +198,26 @@ def test_shape_maps_cc_and_slsn():
+     r = _result("SLSN")
+     flare_bridge._shape_for_skyportal(r)
+     assert r["classifications"][0]["classification"] == "Ic-SLSN"
++
++
++def test_staged_alert_record_turns_rare_on(tmp_path, monkeypatch):
++    import sys
++    import types
++
++    seen = {}
++
++    def analyze(rows, redshift, params, resource_id="obj", work_dir="."):
++        seen.update(params)
++        return {"results": {}, "annotations": {}}
++
++    fake = types.ModuleType("flare.skyportal")
++    fake.analyze = analyze
++    monkeypatch.setitem(sys.modules, "flare", types.ModuleType("flare"))
++    monkeypatch.setitem(sys.modules, "flare.skyportal", fake)
++    (tmp_path / flare_bridge.ALERT_FILE).write_text(json.dumps({"candidate": {"jd": 1.0}}))
++    flare_bridge.run_from_skyportal_inputs(_payload(), work_dir=str(tmp_path))
++    assert seen["rare"] is True and seen["alert_data"] == {"candidate": {"jd": 1.0}}
++
++    seen.clear()
++    flare_bridge.run_from_skyportal_inputs(_payload(), work_dir=str(tmp_path / "nope"))
++    assert "rare" not in seen and "alert_data" not in seen
+diff --git a/tests/test_flare_staging.py b/tests/test_flare_staging.py
+index b39ac7c..9cd2c14 100644
+--- a/tests/test_flare_staging.py
++++ b/tests/test_flare_staging.py
+@@ -37,3 +37,30 @@ def test_context_file_matches_bridge():
+     import flare_bridge
+ 
+     assert flare_staging.CONTEXT_FILE == flare_bridge.CONTEXT_FILE
++
++
++def test_alert_record_disabled_by_default(tmp_path):
++    out = flare_staging.stage_alert({}, {"obj": {"id": "ZTF1"}}, tmp_path, log=lambda *_: None)
++    assert out == []
++    assert not (tmp_path / flare_staging.ALERT_FILE).exists()
++
++
++def test_alert_record_without_skyportal_is_non_fatal(tmp_path):
++    cfg = {"flare": {"use_boom_rare": True}}
++    assert flare_staging.stage(cfg, {"obj": {"id": "ZTF1"}}, tmp_path, log=lambda *_: None) == []
++
++
++def test_alert_record_shape():
++    latest = {"candid": 7, "candidate": {"jd": 2.0, "ra": 1.0}, "properties": {"rock": False}}
++    aux = {"prv_candidates": [{"jd": 1.0, "band": "r"}], "cross_matches": {"NED": []}}
++    rec = flare_staging.alert_record(latest, aux)
++    assert rec["candid"] == 7 and rec["candidate"]["jd"] == 2.0
++    assert rec["prv_candidates"] == aux["prv_candidates"]
++    assert rec["prv_nondetections"] == [] and rec["fp_hists"] == []
++    assert set(flare_staging.AUX_FIELDS) <= set(rec)
++
++
++def test_alert_file_name_matches_bridge():
++    import flare_bridge
++
++    assert flare_staging.ALERT_FILE == flare_bridge.ALERT_FILE

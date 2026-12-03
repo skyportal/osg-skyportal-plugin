@@ -190,6 +190,10 @@ services:
                     # offline, instead of fetching MAST/Data Lab live. false (default)
                     # keeps the live fetch. See flare_staging.py.
                     use_boom_context: false
+                    # true => also stage the BOOM record of the object (alert history,
+                    # non-detections, forced photometry, cross-matches) so the worker
+                    # adds the rare-class score of flare.rare. false (default): no score.
+                    use_boom_rare: false
                 # Per-job scratch dir (inputs.json, etc.). Created on demand.
                 staging_dir: staging
                 auth:
