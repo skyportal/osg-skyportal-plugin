@@ -244,3 +244,77 @@ def test_run_sage_no_good_matches_is_not_a_failure(tmp_path, monkeypatch):
     out = snid_bridge._run_sage(tmp_path / "s.dat", tmp_path / "o", 0.05, 10)
     assert "No good matches found" in out
     assert snid_bridge.parse_summary(out) == {}  # -> "no confident classification"
+
+
+def test_read_spectral_diagnostics_parses_and_handles_missing(tmp_path):
+    import json
+
+    assert snid_bridge.read_spectral_diagnostics(tmp_path / "missing.json") is None
+    bad = tmp_path / "bad.json"
+    bad.write_text("{not json")
+    assert snid_bridge.read_spectral_diagnostics(bad) is None
+    good = tmp_path / "ok_diagnostics.json"
+    payload = {"summary": {"v_phot_km_s": 16400.0, "v_phot_line": "Si II 6355"}}
+    good.write_text(json.dumps(payload))
+    assert snid_bridge.read_spectral_diagnostics(good) == payload
+
+
+def test_run_end_to_end_collects_spectral_diagnostics_and_annotations(tmp_path, monkeypatch):
+    import json
+
+    diag_payload = {
+        "redshift_used": 0.153,
+        "sn_type_used": "Ic Ic-broad",
+        "sn_family": "Ic-BL",
+        "continuum": {"model": "blackbody", "temperature_k": 5598.0},
+        "absorption_lines": [
+            {"line": "Si II 6355", "velocity_km_s": 16397.3, "pew_a": 102.7, "snr": 20.9}
+        ],
+        "host_emission_lines": [
+            {"line": "Halpha", "z_measured": 0.1530, "ew_a": 10.3, "snr": 11.1}
+        ],
+        "summary": {
+            "v_phot_km_s": 16397.3,
+            "v_phot_err_km_s": 778.0,
+            "v_phot_line": "Si II 6355",
+            "continuum_model": "blackbody",
+            "continuum_temp_k": 5598.0,
+            "powerlaw_beta_lambda": None,
+            "balmer_ebv_host": 0.0,
+        },
+    }
+
+    def fake_run(spectrum, outdir, z, timeout, clip_host_lines=True):
+        stem = spectrum.stem
+        (outdir / f"{stem}.output").write_text(OUTPUT_TABLE)
+        (outdir / f"{stem}_template_01_flux.dat").write_text("4000 1.0\n5000 2.0\n")
+        (outdir / f"{stem}_diagnostics.json").write_text(json.dumps(diag_payload))
+        return SUMMARY_LINE
+
+    monkeypatch.setattr(snid_bridge, "_run_sage", fake_run)
+    result = snid_bridge.run_from_skyportal_inputs(
+        _payload(), resource_id="ZTF26aakjzdt", work_dir=str(tmp_path)
+    )
+    assert result["status"] == "success"
+    assert result["results"]["spectral_diagnostics"] == diag_payload
+    assert result["annotations"]["snid_v_phot_km_s"] == pytest.approx(16397.3)
+    assert result["annotations"]["snid_v_phot_line"] == "Si II 6355"
+    assert result["annotations"]["snid_continuum_temp_k"] == pytest.approx(5598.0)
+
+
+def test_run_sage_passes_no_diagnostics_when_disabled(tmp_path, monkeypatch):
+    calls = []
+
+    class _Proc:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    monkeypatch.setattr(
+        snid_bridge.subprocess, "run", lambda cmd, **kw: calls.append(cmd) or _Proc()
+    )
+    spec, out = tmp_path / "s.dat", tmp_path / "o"
+    snid_bridge._run_sage(spec, out, 0.05, 10, compute_diagnostics=True)
+    assert "--no-diagnostics" not in calls[-1]
+    snid_bridge._run_sage(spec, out, 0.05, 10, compute_diagnostics=False)
+    assert "--no-diagnostics" in calls[-1]
