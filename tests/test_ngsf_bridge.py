@@ -353,3 +353,80 @@ def test_host_line_redshift_is_only_set_when_masking_asks_for_it(tmp_path, monke
     tree = ngsf_bridge._prepare_tree(tmp_path / "run", payload, 4000.0, 9000.0)
     cfg = json.loads((tree / "config" / "parameters.json").read_text())
     assert "mask_host_lines_z" not in cfg
+    assert cfg["compute_diagnostics"] == 1
+
+
+def test_compute_diagnostics_can_be_disabled_via_request(tmp_path, monkeypatch):
+    _fake_ngsf_tree(tmp_path, monkeypatch)
+    payload = {"analysis_parameters": {"compute_diagnostics": 0}}
+    tree = ngsf_bridge._prepare_tree(tmp_path / "run", payload, 4000.0, 9000.0)
+    cfg = json.loads((tree / "config" / "parameters.json").read_text())
+    assert cfg["compute_diagnostics"] == 0
+
+
+def test_read_spectral_diagnostics_handles_valid_missing_and_corrupt(tmp_path):
+    assert ngsf_bridge.read_spectral_diagnostics(tmp_path / "missing.json") is None
+
+    bad = tmp_path / "bad.json"
+    bad.write_text("{not valid json")
+    assert ngsf_bridge.read_spectral_diagnostics(bad) is None
+
+    arr = tmp_path / "list.json"
+    arr.write_text("[1, 2, 3]")
+    assert ngsf_bridge.read_spectral_diagnostics(arr) is None
+
+    good = tmp_path / "obj_ngsf0_diagnostics.json"
+    diag = {
+        "redshift_used": 0.153,
+        "host_subtracted": True,
+        "continuum": {"model": "powerlaw+blackbody", "temperature_k": 6720.0},
+        "absorption_lines": [{"line": "O I 7774", "velocity_km_s": 14570.0}],
+        "host_emission_lines": [],
+        "balmer_ebv_host": None,
+        "summary": {
+            "v_phot_km_s": 14570.0,
+            "v_phot_line": "O I 7774",
+            "continuum_temp_k": 6720.0,
+        },
+    }
+    good.write_text(json.dumps(diag))
+    assert ngsf_bridge.read_spectral_diagnostics(good) == diag
+
+
+def test_collect_and_run_surface_spectral_diagnostics_and_annotations(tmp_path, monkeypatch):
+    diag = {
+        "redshift_used": 0.153,
+        "host_subtracted": True,
+        "continuum": {"model": "powerlaw+blackbody", "temperature_k": 6720.0},
+        "absorption_lines": [{"line": "O I 7774", "velocity_km_s": 15200.0}],
+        "host_emission_lines": [{"line": "Halpha", "z_measured": 0.15302}],
+        "balmer_ebv_host": 0.25,
+        "summary": {
+            "v_phot_km_s": 15200.0,
+            "v_phot_line": "O I 7774",
+            "continuum_temp_k": 6720.0,
+        },
+    }
+
+    tree = tmp_path / "NGSF"
+    (tree / "fit_results").mkdir(parents=True)
+    (tree / "fit_results" / "obj_spec0.csv").write_text(
+        "SPECTRUM,GALAXY,SN,Z,Phase,CHI2/dof\na,Sb,Ic-BL/1998bw/phase-band : 2.0B,0.153,2.0,1.8\n"
+    )
+    (tree / "fit_results" / "obj_spec0_ngsf0_diagnostics.json").write_text(json.dumps(diag))
+
+    collected = ngsf_bridge._collect(tree, "obj_spec0", free_z=True, n_results=3)
+    assert collected["spectral_diagnostics"] == diag
+
+    monkeypatch.setattr(ngsf_bridge, "_prepare_tree", lambda *a, **k: tree)
+    monkeypatch.setattr(ngsf_bridge, "_run_ngsf", lambda *a, **k: None)
+    monkeypatch.setattr(ngsf_bridge, "_collect", lambda *a, **k: collected)
+
+    result = ngsf_bridge.run_from_skyportal_inputs(
+        _payload(), resource_id="obj", work_dir=str(tmp_path)
+    )
+    assert result["status"] == "success"
+    assert result["results"]["spectral_diagnostics"] == diag
+    assert result["annotations"]["ngsf_v_phot_km_s"] == 15200.0
+    assert result["annotations"]["ngsf_v_phot_line"] == "O I 7774"
+    assert result["annotations"]["ngsf_continuum_temp_k"] == 6720.0
