@@ -59,6 +59,7 @@ DEFAULTS = {
     "mask_galaxy_lines": 0,
     "continuum_width": 0,
     "continuum_order": 0,
+    "compute_diagnostics": 1,
 }
 
 
@@ -202,6 +203,7 @@ def _prepare_tree(root: Path, payload: dict, lo: float, hi: float) -> Path:
             "mask_galaxy_lines": int(params["mask_galaxy_lines"]),
             "continuum_width": int(params["continuum_width"]),
             "continuum_order": int(params["continuum_order"]),
+            "compute_diagnostics": int(params["compute_diagnostics"]),
             "show_plot": 0,
             "show_plot_png": 1,
             "fritz_token": "",
@@ -257,6 +259,19 @@ def read_model_spectrum(path: Path, max_points: int = 3000) -> list | None:
     return pts
 
 
+def read_spectral_diagnostics(path: Path) -> dict | None:
+    """Post-fit spectroscopic diagnostics (``<stem>_ngsf0_diagnostics.json``)
+    written by NGSF: continuum decomposition, P-Cygni/absorption kinematics,
+    narrow host emission lines, and Balmer E(B-V)_host."""
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def chi2_constraint_width(path: Path) -> float | None:
     """Width in z of the near-minimum region of NGSF's chi2(z) profile
     (``<stem>_chi2_vs_z.csv``): max minus min Z over the grid steps within 1% of
@@ -303,11 +318,13 @@ def _collect(tree: Path, stem: str, free_z: bool, n_results: int) -> dict:
         if png.exists():
             plots.append(str(png))
     model_spectrum = read_model_spectrum(out_dir / f"{stem}_ngsf0_model.txt")
+    spectral_diagnostics = read_spectral_diagnostics(out_dir / f"{stem}_ngsf0_diagnostics.json")
     return {
         "rows": top,
         "best": top[0] if top else None,
         "plot_files": plots,
         "model_spectrum": model_spectrum,
+        "spectral_diagnostics": spectral_diagnostics,
         "chi2_z_width": chi2_constraint_width(out_dir / f"{stem}_chi2_vs_z.csv"),
     }
 
@@ -398,6 +415,7 @@ def run_from_skyportal_inputs(payload: dict, resource_id: str = "obj", work_dir:
     # pass is a single point). A shape measure only; width does not predict
     # correctness, so it stays a plain field, never a confidence score.
     chi2_width = (passes.get("free_z") or {}).get("chi2_z_width")
+    spectral_diagnostics = headline.get("spectral_diagnostics") if headline else None
 
     results = {
         "spectrum": {
@@ -413,6 +431,8 @@ def run_from_skyportal_inputs(payload: dict, resource_id: str = "obj", work_dir:
         "chi2_constraint_width": chi2_width,
         "passes": passes,
     }
+    if spectral_diagnostics is not None:
+        results["spectral_diagnostics"] = spectral_diagnostics
 
     if not fit_ok:
         overlap_txt = f"{overlap:.0%}" if overlap is not None else "unknown"
@@ -443,6 +463,13 @@ def run_from_skyportal_inputs(payload: dict, resource_id: str = "obj", work_dir:
         bits.append(f"host {best['GALAXY']}")
     model_spectrum_summary = " · ".join(bits) or None
 
+    diag_summary = (spectral_diagnostics or {}).get("summary") or {}
+    v_phot = _to_float(diag_summary.get("v_phot_km_s"))
+    v_phot_line = diag_summary.get("v_phot_line")
+    cont_temp = _to_float(diag_summary.get("continuum_temp_k"))
+    if cont_temp is None and isinstance((spectral_diagnostics or {}).get("continuum"), dict):
+        cont_temp = _to_float(spectral_diagnostics["continuum"].get("temperature_k"))
+
     annotations = {
         "ngsf_classification": _sn_type(best),
         "ngsf_redshift": z_best,
@@ -450,6 +477,9 @@ def run_from_skyportal_inputs(payload: dict, resource_id: str = "obj", work_dir:
         "ngsf_host_galaxy": best.get("GALAXY"),
         "ngsf_phase": _to_float(best.get("Phase")),
         "ngsf_chi2_constraint_width": chi2_width,
+        "ngsf_v_phot_km_s": v_phot,
+        "ngsf_v_phot_line": v_phot_line,
+        "ngsf_continuum_temp_k": cont_temp,
     }
     annotations = {k: v for k, v in annotations.items() if v is not None}
 
