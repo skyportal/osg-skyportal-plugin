@@ -1,0 +1,30 @@
+{
+  "wrapper": ["survey_sim"],
+  "singularity_image": [
+    "/cvmfs/singularity.opensciencegrid.org/nuclear-multimessenger-astronomy/survey-sim:latest",
+    "docker://ghcr.io/nuclear-multimessenger-astronomy/survey-sim:latest"
+  ],
+  "mode": ["auto", "gcn_efficiency", "population_sim"],
+  "population": [
+    "kilonova",
+    "snia",
+    "snii",
+    "sniib",
+    "sniax",
+    "tde",
+    "fbot",
+    "csm",
+    "cocoon"
+  ],
+  "model": ["auto", "metzger_kn", "bazin", "villar", "tde", "afterglow", "blastwave"],
+  "survey": ["", "ztf_boom"],
+  "instrument_name": {"type": "string", "title": "Instrument name (GCN mode)"},
+  "window_days": {"type": "number", "default": 3.0},
+  "n_transients": {"type": "number", "default": 10000},
+  "peak_abs_mag": {"type": "number", "default": -16.0},
+  "min_detections": {"type": "number", "default": 2},
+  "snr_threshold": {"type": "number", "default": 5.0},
+  "request_cpus": {"type": "number", "default": 2},
+  "request_memory": {"type": "number", "default": 4096},
+  "max_runtime_seconds": {"type": "number", "default": 1800}
+}

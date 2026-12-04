@@ -321,6 +321,11 @@ WRAPPER_DEFAULT_IMAGE = {
     # GPU (request_gpus via WRAPPER_DEFAULT_RESOURCES). docker://nsarinastro/redback-jax
     # is the fallback; :latest is the CPU image for an explicit request_gpus=0.
     "redback": "/cvmfs/singularity.opensciencegrid.org/nsarinastro/redback-jax:gpu",
+    # survey-sim (Rust + PyO3 survey efficiency & rate simulation): CVMFS mirror
+    # of ghcr.io/nuclear-multimessenger-astronomy/survey-sim:latest.
+    "survey_sim": (
+        "/cvmfs/singularity.opensciencegrid.org/nuclear-multimessenger-astronomy/survey-sim:latest"
+    ),
 }
 
 # The GW searches pull whole .gwf frame files (O4 hoft frames are ~1.5 GB each,
@@ -334,6 +339,8 @@ WRAPPER_DEFAULT_RESOURCES = {
     "fleet": {"request_disk": 3072},
     # Hours on CPU.
     "redback": {"request_gpus": 1, "request_memory": 8192},
+    # Rayon parallelism and headroom for skymaps / survey HDF5 downloads.
+    "survey_sim": {"request_cpus": 2, "request_memory": 4096, "request_disk": 2048},
 }
 
 # wrapper -> (entrypoint, extra bridge/helper basenames). The single runtime
@@ -357,6 +364,7 @@ WRAPPER_FILES = {
     # bridge) but is its own named wrapper so it gets its own CVMFS image + GPU
     # resources; ships only the redback bridge (the redback-jax image has no fiesta).
     "redback": ("fiesta_wrapper.py", ["redback_bridge.py"]),
+    "survey_sim": ("survey_sim_wrapper.py", ["survey_sim_bridge.py"]),
 }
 _FIESTA_FILES = ("fiesta_wrapper.py", ["fiesta_bridge.py", "redback_bridge.py"])
 
@@ -419,6 +427,7 @@ def _stage_wrapper_job(
         "jax_snana",
         "astranet",
         "redback",
+        "survey_sim",
     ) or params.get("use_wrapper", cfg.get("defaults", {}).get("use_wrapper", False))
     if not use_wrapper:
         return {}, None, []
@@ -538,12 +547,29 @@ def _stage_wrapper_job(
 
         transfer += [str(p) for p in flare_staging.stage(cfg, inputs, job_dir, log=log)]
 
+    # survey_sim: stage SkyPortal localization skymap (rasterized) and observations
+    # when triggered on a GCN event or observation plan. Non-fatal.
+    if wrapper == "survey_sim":
+        import survey_sim_staging
+
+        transfer += [str(p) for p in survey_sim_staging.stage(cfg, inputs, job_dir, log=log)]
+
     # Cross-job JAX compile cache: ship a shared pre-warmed cache dir in so repeat
     # fits reuse compiled kernels. Fiesta-only (periodfind doesn't use JAX).
     # Absent/empty => wrapper's per-job cache. The dir lands in the sandbox under
     # its basename; populate it out-of-band.
     jax_cache_dir = cfg.get("jax_cache_dir")
-    non_jax = ("periodfind", "mosfit", "pygrb", "ngsf", "snid", "alma", "aframe", "astranet")
+    non_jax = (
+        "periodfind",
+        "mosfit",
+        "pygrb",
+        "ngsf",
+        "snid",
+        "alma",
+        "aframe",
+        "astranet",
+        "survey_sim",
+    )
     if wrapper not in non_jax and jax_cache_dir:
         cache_path = Path(jax_cache_dir).resolve()
         if cache_path.is_dir() and any(cache_path.iterdir()):
@@ -896,6 +922,12 @@ def submit_jobs_batch(cfg: dict, items: list[dict]) -> list[tuple[int, int]]:
             staged = flare_staging.stage(cfg, it.get("inputs") or {}, job_dir, log=log)
             if staged:
                 extra_files = "".join("," + str(p) for p in staged)
+        elif wrapper == "survey_sim":
+            import survey_sim_staging
+
+            staged = survey_sim_staging.stage(cfg, it.get("inputs") or {}, job_dir, log=log)
+            if staged:
+                extra_files = "".join("," + str(p) for p in staged)
         osdf_url = (out_prefix.rstrip("/") + f"/{cluster_uuid}.json") if out_prefix else ""
         itemdata.append(
             {
@@ -1010,6 +1042,10 @@ def _insufficient_data_reason(item: dict) -> str | None:
             import jax_snana_bridge
 
             return jax_snana_bridge.insufficient_data_reason(inputs)
+        if wrapper == "survey_sim":
+            import survey_sim_bridge
+
+            return survey_sim_bridge.insufficient_data_reason(inputs)
         if wrapper == "flare":
             import flare_bridge
 
@@ -1713,6 +1749,8 @@ class AnalysisHandler(tornado.web.RequestHandler):
                     params.setdefault("wrapper", "jax_snana")
                 elif "alma" in name:
                     params.setdefault("wrapper", "alma")
+                elif "survey_sim" in name or "survey-sim" in name or "surveysim" in name:
+                    params.setdefault("wrapper", "survey_sim")
                 elif "redback" in name:
                     # Its own named wrapper (own CVMFS image + GPU resources); the
                     # backend selects the redback bridge inside the shared fiesta wrapper.
@@ -1760,6 +1798,7 @@ class AnalysisHandler(tornado.web.RequestHandler):
             "oracle",
             "fleet",
             "flare",
+            "survey_sim",
         ):
             _dispatch(self.cfg, item)
             self.write({"status": "pending", "queued": True})
