@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import math
 import os
 import re
@@ -43,6 +44,8 @@ DEFAULTS = {
     # Mask host-galaxy emission lines at the source redshift so they do not drive
     # the classification; only takes effect when a redshift is available.
     "clip_host_lines": True,
+    # Compute post-fit spectroscopic diagnostics (<stem>_diagnostics.json).
+    "compute_diagnostics": True,
 }
 
 
@@ -167,7 +170,12 @@ def _ensure_template_dir(work: Path) -> None:
 
 
 def _run_sage(
-    spectrum: Path, outdir: Path, z: float | None, timeout: int, clip_host_lines: bool = True
+    spectrum: Path,
+    outdir: Path,
+    z: float | None,
+    timeout: int,
+    clip_host_lines: bool = True,
+    compute_diagnostics: bool = True,
 ) -> str:
     """Run ``sage identify`` in --complete mode (writes plots + the .output file)."""
     cmd = [SAGE_BIN, "identify", str(spectrum), "--complete", "--output-dir", str(outdir)]
@@ -177,6 +185,8 @@ def _run_sage(
         # without one, so only meaningful alongside --forced-redshift.
         if clip_host_lines:
             cmd += ["--emclip"]
+    if not compute_diagnostics:
+        cmd += ["--no-diagnostics"]
     env = {**os.environ, "MPLBACKEND": "Agg"}
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
     if proc.returncode != 0:
@@ -284,6 +294,19 @@ def read_model_spectrum(outdir: Path, stem: str, max_points: int = 3000) -> list
     return pts
 
 
+def read_spectral_diagnostics(path: Path) -> dict | None:
+    """Post-fit spectroscopic diagnostics (``<stem>_diagnostics.json``) written
+    by SNID-SAGE: continuum decomposition, P-Cygni/absorption kinematics,
+    narrow host emission lines, and Balmer E(B-V)_host."""
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def run_from_skyportal_inputs(payload: dict, resource_id: str = "obj", work_dir: str = ".") -> dict:
     params = _params(payload)
     n_results = int(params["n_results"])
@@ -297,16 +320,25 @@ def run_from_skyportal_inputs(payload: dict, resource_id: str = "obj", work_dir:
     spectrum = work / f"{stem}.dat"
     n_samples = write_spectrum_ascii(row, spectrum)
 
-    z = resolve_redshift(payload) if not _params(payload).get("free_redshift") else None
-    clip_host_lines = _as_bool(_params(payload).get("clip_host_lines"), default=True)
+    z = resolve_redshift(payload) if not params.get("free_redshift") else None
+    clip_host_lines = _as_bool(params.get("clip_host_lines"), default=True)
+    compute_diagnostics = _as_bool(params.get("compute_diagnostics"), default=True)
     outdir = work / "snid_out"
     outdir.mkdir(parents=True, exist_ok=True)
 
-    stdout = _run_sage(spectrum, outdir, z, timeout, clip_host_lines)
+    if compute_diagnostics:
+        stdout = _run_sage(spectrum, outdir, z, timeout, clip_host_lines)
+    else:
+        stdout = _run_sage(spectrum, outdir, z, timeout, clip_host_lines, compute_diagnostics=False)
     summary = parse_summary(stdout)
     matches = parse_template_matches(outdir / f"{stem}.output", n_results)
     plots = _collect_plots(outdir, stem)
     model_spectrum = read_model_spectrum(outdir, stem)
+    spectral_diagnostics = (
+        read_spectral_diagnostics(outdir / f"{stem}_diagnostics.json")
+        if compute_diagnostics
+        else None
+    )
 
     # Classification headline for the overlay hover (type/subtype/z/quality/score).
     model_spectrum_summary = None
@@ -320,12 +352,22 @@ def run_from_skyportal_inputs(payload: dict, resource_id: str = "obj", work_dir:
             bits.append(f"score {matches[0]['score']:.1f}")
         model_spectrum_summary = " · ".join(bits)
 
+    diag_summary = (spectral_diagnostics or {}).get("summary") or {}
+    v_phot = _to_float(diag_summary.get("v_phot_km_s"))
+    v_phot_line = diag_summary.get("v_phot_line")
+    cont_temp = _to_float(diag_summary.get("continuum_temp_k"))
+    if cont_temp is None and isinstance((spectral_diagnostics or {}).get("continuum"), dict):
+        cont_temp = _to_float(spectral_diagnostics["continuum"].get("temperature_k"))
+
     annotations = {
         "snid_classification": summary.get("type"),
         "snid_subtype": summary.get("subtype"),
         "snid_redshift": summary.get("redshift"),
         "snid_age": summary.get("age"),
         "snid_match_quality": summary.get("match_quality"),
+        "snid_v_phot_km_s": v_phot,
+        "snid_v_phot_line": v_phot_line,
+        "snid_continuum_temp_k": cont_temp,
     }
     annotations = {k: v for k, v in annotations.items() if v is not None}
 
@@ -340,20 +382,24 @@ def run_from_skyportal_inputs(payload: dict, resource_id: str = "obj", work_dir:
     else:
         message = "SNID-SAGE produced no confident classification"
 
+    results = {
+        "spectrum": {
+            "index": index,
+            "observed_at": row.get("observed_at"),
+            "origin": row.get("origin"),
+            "n_samples": n_samples,
+        },
+        "redshift_used": z,
+        "classification": summary,
+        "template_matches": matches,
+    }
+    if spectral_diagnostics is not None:
+        results["spectral_diagnostics"] = spectral_diagnostics
+
     return {
         "status": "success",
         "message": message,
-        "results": {
-            "spectrum": {
-                "index": index,
-                "observed_at": row.get("observed_at"),
-                "origin": row.get("origin"),
-                "n_samples": n_samples,
-            },
-            "redshift_used": z,
-            "classification": summary,
-            "template_matches": matches,
-        },
+        "results": results,
         "annotations": annotations,
         "model_spectrum": model_spectrum,
         "model_spectrum_summary": model_spectrum_summary,
