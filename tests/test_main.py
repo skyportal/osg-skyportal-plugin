@@ -1067,3 +1067,31 @@ def test_batch_transfer_ships_extra_files_for_fleet(
     )
     assert "$(extra_files)" in last_submit_desc["transfer_input_files"]
     assert last_itemdata[0]["extra_files"] == "," + str(staged[0])
+
+
+def test_batch_transfer_ships_extra_files_for_survey_sim(
+    plugin_cfg, last_submit_desc, last_itemdata, tmp_path, monkeypatch
+):
+    """survey_sim stages per-proc skymap and observation files onto batch procs too."""
+    import survey_sim_staging
+
+    staged = [tmp_path / "survey_sim_skymap.npz", tmp_path / "survey_sim_observations.json"]
+    for p in staged:
+        p.write_text("{}")
+    monkeypatch.setattr(survey_sim_staging, "stage", lambda *a, **k: staged)
+    main.submit_jobs_batch(
+        plugin_cfg,
+        [
+            {
+                "analysis_name": "survey_sim_osg",
+                "resource_id": "2026-12-01T00:00:00",
+                "inputs": {
+                    "gcn_event": {"dateobs": "2026-12-01T00:00:00"},
+                    "analysis_parameters": {"wrapper": "survey_sim"},
+                },
+            }
+        ],
+    )
+    assert last_submit_desc["+SingularityImage"] == f'"{main.WRAPPER_DEFAULT_IMAGE["survey_sim"]}"'
+    assert "$(extra_files)" in last_submit_desc["transfer_input_files"]
+    assert last_itemdata[0]["extra_files"] == "," + ",".join(str(p) for p in staged)
