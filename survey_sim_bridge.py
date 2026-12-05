@@ -6,9 +6,8 @@ Supports two modes under one wrapper:
     via ``survey_sim.Skymap``, and runs ``SimulationPipeline`` on the observed
     pointings to estimate transient detection efficiency.
   * ``population_sim`` (default when no ``gcn_event`` is present):
-    loads a survey store (inline/staged observations, ``ztf_boom``, ``rubin``,
-    ``ztf_csv``, ``argus_csv``, or ``argus``), builds one or more transient
-    populations + Rust-native lightcurve models + ``DetectionCriteria``, runs
+    loads a survey store (inline/staged observations or ``ztf_boom``), builds one
+    or more transient populations + Rust-native lightcurve models + ``DetectionCriteria``, runs
     ``SimulationPipeline``, and optionally computes ``KilonovaImposterAnalysis``.
 
 Stdlib only at import time so tests run without the survey-sim container.
@@ -27,7 +26,9 @@ SKYMAP_FILE = "survey_sim_skymap.npz"
 OBSERVATIONS_FILE = "survey_sim_observations.json"
 
 VALID_MODES = ("auto", "gcn_efficiency", "population_sim")
-VALID_SURVEYS = ("ztf_boom", "rubin", "ztf_csv", "argus_csv", "argus")
+VALID_SURVEYS = ("ztf_boom",)
+
+ANNOTATION_ORIGIN = "survey_sim"
 
 # Normalized key -> (survey_sim population class name, TransientType Display key, default model).
 POPULATION_SPECS: dict[str, tuple[str, str, str]] = {
@@ -41,9 +42,6 @@ POPULATION_SPECS: dict[str, tuple[str, str, str]] = {
     "cocoon": ("ShockedCocoonPopulation", "ShockedCocoon", "bazin"),
     "tde": ("TdePopulation", "TDE", "tde"),
     "fbot": ("FbotPopulation", "FBOT", "bazin"),
-    "grb": ("GrbPopulation", "Afterglow", "blastwave"),
-    "on_axis_grb": ("OnAxisGrbPopulation", "Afterglow", "blastwave"),
-    "off_axis_grb": ("OffAxisGrbPopulation", "Afterglow", "blastwave"),
 }
 
 VALID_MODELS = (
@@ -80,7 +78,6 @@ DEFAULTS: dict[str, Any] = {
     "nside": 64,
     "rate": None,
     "z_max": None,
-    "peak_abs_mag": -16.0,
     "fade_rate_mag_per_day": 0.0,
     "min_detections": 2,
     "min_bands": 1,
@@ -152,7 +149,7 @@ def resolve_mode(payload: dict) -> str:
         raise ValueError(f"unknown survey_sim mode {mode!r}; expected one of {VALID_MODES}")
     if mode != "auto":
         return mode
-    if payload.get("gcn_event") or params.get("skymap") or params.get("skymap_path"):
+    if payload.get("gcn_event") or params.get("skymap"):
         return "gcn_efficiency"
     return "population_sim"
 
@@ -179,14 +176,10 @@ def insufficient_data_reason(payload: dict) -> str | None:
     try:
         mode = resolve_mode(payload)
         params = _params(payload)
-        pops = _requested_populations(params)
+        _requested_populations(params)
         model = str(params.get("model") or "auto").strip().lower()
         if model not in VALID_MODELS:
             return f"unknown survey_sim model {model!r}; expected one of {VALID_MODELS}"
-        if any(p in ("grb", "on_axis_grb", "off_axis_grb") for p in pops) and not params.get(
-            "grb_catalog_path"
-        ):
-            return "GRB populations require analysis_parameters.grb_catalog_path"
         survey = params.get("survey")
         if survey and str(survey).strip().lower() not in VALID_SURVEYS:
             return f"unknown survey {survey!r}; expected one of {VALID_SURVEYS}"
@@ -194,14 +187,33 @@ def insufficient_data_reason(payload: dict) -> str | None:
             mode == "population_sim"
             and not survey
             and not params.get("observations")
-            and not params.get("observations_file")
             and not params.get("observation_plan_id")
             and not _as_bool(params.get("stage_observations"), False)
         ):
             return (
                 "population_sim requires 'survey' (e.g. 'ztf_boom'), 'observations', "
-                "'observations_file', or 'observation_plan_id'"
+                "or 'observation_plan_id'"
             )
+        if mode == "gcn_efficiency":
+            instrument = params.get("instrument_name") or params.get("instrument")
+            if (
+                not instrument
+                and not params.get("observation_plan_id")
+                and not params.get("observations")
+            ):
+                return (
+                    "gcn_efficiency requires 'instrument_name': observations are fetched "
+                    "for one instrument and its field of view sets the coverage"
+                )
+            has_hw = (
+                _as_float(params.get("hw_ra")) is not None
+                and _as_float(params.get("hw_dec")) is not None
+            )
+            if instrument and not has_hw and _table_fov(str(instrument)) is None:
+                return (
+                    f"no field of view known for instrument {instrument!r}; "
+                    "set 'hw_ra' and 'hw_dec'"
+                )
         return None
     except ValueError as e:
         return str(e)
@@ -215,8 +227,7 @@ def _load_observations(params: dict, workdir: Path) -> tuple[list[dict], dict[st
             raw = json.loads(raw)
         return list(raw), meta
 
-    path_str = params.get("observations_file")
-    path = Path(path_str) if path_str else (workdir / OBSERVATIONS_FILE)
+    path = workdir / OBSERVATIONS_FILE
     if path.is_file():
         data = json.loads(path.read_text())
         if isinstance(data, dict):
@@ -243,22 +254,25 @@ def _load_skymap(survey_sim: Any, params: dict, workdir: Path) -> Any | None:
             [float(x) for x in inline["distnorm"]] if inline.get("distnorm") is not None else None,
         )
 
-    path_str = params.get("skymap_path")
-    path = Path(path_str) if path_str else (workdir / SKYMAP_FILE)
+    path = workdir / SKYMAP_FILE
     if not path.is_file():
         return None
-    if path.suffix.lower() in (".h5", ".hdf5"):
-        return survey_sim.Skymap.from_hdf5(str(path))
-    if path.suffix.lower() == ".npz":
-        with np.load(path) as data:
-            return survey_sim.Skymap.from_arrays(
-                int(data["nside"]),
-                data["prob"].astype(float).tolist(),
-                data["distmu"].astype(float).tolist() if "distmu" in data else None,
-                data["distsigma"].astype(float).tolist() if "distsigma" in data else None,
-                data["distnorm"].astype(float).tolist() if "distnorm" in data else None,
-            )
-    raise ValueError(f"unsupported skymap file format: {path}")
+    with np.load(path) as data:
+        return survey_sim.Skymap.from_arrays(
+            int(data["nside"]),
+            data["prob"].astype(float).tolist(),
+            data["distmu"].astype(float).tolist() if "distmu" in data else None,
+            data["distsigma"].astype(float).tolist() if "distsigma" in data else None,
+            data["distnorm"].astype(float).tolist() if "distnorm" in data else None,
+        )
+
+
+def _table_fov(instrument: str) -> tuple[float, float] | None:
+    key = instrument.strip().lower()
+    for name, dims in INSTRUMENT_FOV_HALF_WIDTHS.items():
+        if name in key:
+            return dims
+    return None
 
 
 def _resolve_fov(params: dict, obs_meta: dict) -> tuple[float, float]:
@@ -271,11 +285,13 @@ def _resolve_fov(params: dict, obs_meta: dict) -> tuple[float, float]:
         or params.get("instrument")
         or obs_meta.get("instrument")
         or ""
-    ).lower()
-    for name, dims in INSTRUMENT_FOV_HALF_WIDTHS.items():
-        if name in instrument:
-            return hw_ra or dims[0], hw_dec or dims[1]
-    return hw_ra or 3.43, hw_dec or 3.43
+    )
+    dims = _table_fov(instrument) if instrument else None
+    if dims is None:
+        raise ValueError(
+            f"no field of view known for instrument {instrument!r}; set 'hw_ra' and 'hw_dec'"
+        )
+    return hw_ra or dims[0], hw_dec or dims[1]
 
 
 def _build_survey_store(survey_sim: Any, params: dict, observations: list[dict]) -> tuple[Any, int]:
@@ -302,37 +318,6 @@ def _build_survey_store(survey_sim: Any, params: dict, observations: list[dict])
             nside=nside,
         )
         return store, int(getattr(store, "n_observations", 0))
-    if survey == "rubin":
-        path = params.get("survey_path")
-        if not path:
-            raise ValueError("survey='rubin' requires analysis_parameters.survey_path")
-        store = survey_sim.SurveyStore.from_rubin(str(path), nside=nside)
-        return store, int(getattr(store, "n_observations", 0))
-    if survey == "ztf_csv":
-        path = params.get("survey_path")
-        if not path:
-            raise ValueError("survey='ztf_csv' requires analysis_parameters.survey_path")
-        store = survey_sim.SurveyStore.from_ztf(str(path), nside=nside)
-        return store, int(getattr(store, "n_observations", 0))
-    if survey == "argus_csv":
-        path = params.get("survey_path")
-        if not path:
-            raise ValueError("survey='argus_csv' requires analysis_parameters.survey_path")
-        store = survey_sim.SurveyStore.from_argus_csv(str(path), nside=nside)
-        return store, int(getattr(store, "n_observations", 0))
-    if survey == "argus":
-        paths = params.get("survey_paths") or (
-            [params["survey_path"]] if params.get("survey_path") else None
-        )
-        if not paths:
-            raise ValueError("survey='argus' requires analysis_parameters.survey_paths")
-        store = survey_sim.SurveyStore.from_argus(
-            [str(p) for p in paths],
-            band=str(params.get("band") or "g"),
-            nside=nside,
-            stack_window_s=_as_float(params.get("stack_window_s")),
-        )
-        return store, int(getattr(store, "n_observations", 0))
     raise ValueError("no observations staged or provided, and no survey preset specified")
 
 
@@ -345,31 +330,22 @@ def _build_population(survey_sim: Any, name: str, params: dict) -> tuple[Any, st
     if _as_float(params.get("z_max")) is not None:
         kwargs["z_max"] = float(params["z_max"])
 
-    if name in ("grb", "on_axis_grb", "off_axis_grb"):
-        catalog_path = params.get("grb_catalog_path")
-        if not catalog_path:
-            raise ValueError(f"population {name!r} requires grb_catalog_path")
-        return cls(str(catalog_path), **kwargs), transient_type, default_model
     if name == "fixed_metzger_kn":
         for key in ("mej", "vej", "kappa"):
             val = _as_float(params.get(key))
             if val is not None:
                 kwargs[key] = val
         return cls(**kwargs), transient_type, default_model
-    if name in ("kilonova", "snia", "snii", "sniib", "tde") and params.get("peak_abs_mag") not in (
-        None,
-        "",
-    ):
-        # Only override peak_abs_mag when user explicitly set it or for default KN.
-        if name == "kilonova" or "peak_abs_mag" in (params.get("_explicit_keys") or set()):
-            kwargs["peak_abs_mag"] = float(params["peak_abs_mag"])
+    peak = _as_float(params.get("peak_abs_mag"))
+    if name in ("kilonova", "snia", "snii", "sniib", "tde") and peak is not None:
+        kwargs["peak_abs_mag"] = peak
     return cls(**kwargs), transient_type, default_model
 
 
 def _build_model(survey_sim: Any, model_name: str, params: dict) -> Any:
     if model_name == "metzger_kn":
         return survey_sim.MetzgerKNModel(
-            peak_abs_mag=float(params.get("peak_abs_mag", -16.0)),
+            peak_abs_mag=_as_float(params.get("peak_abs_mag"), -16.0),
         )
     if model_name == "blastwave":
         kwargs: dict[str, Any] = {}
@@ -410,17 +386,14 @@ def _serialize_rate_summary(rs: Any) -> dict[str, Any]:
     }
 
 
-def _run_pipeline(
-    survey_sim: Any, store: Any, params: dict, explicit_keys: set[str]
-) -> dict[str, Any]:
+def _run_pipeline(survey_sim: Any, store: Any, params: dict) -> dict[str, Any]:
     pop_names = _requested_populations(params)
     model_override = str(params.get("model") or "auto").strip().lower()
-    build_params = {**params, "_explicit_keys": explicit_keys}
 
     populations = []
     models: dict[str, Any] = {}
     for name in pop_names:
-        pop, transient_type, default_model = _build_population(survey_sim, name, build_params)
+        pop, transient_type, default_model = _build_population(survey_sim, name, params)
         populations.append(pop)
         chosen_model = default_model if model_override == "auto" else model_override
         models.setdefault(transient_type, _build_model(survey_sim, chosen_model, params))
@@ -484,9 +457,7 @@ def run_from_skyportal_inputs(
     import survey_sim
 
     workdir = Path(workdir)
-    raw_params = payload.get("analysis_parameters") or {}
     params = _params(payload)
-    explicit_keys = set(raw_params.keys())
     mode = resolve_mode(payload)
 
     observations, obs_meta = _load_observations(params, workdir)
@@ -524,7 +495,7 @@ def run_from_skyportal_inputs(
                     horizons = _obs_detection_horizons_mpc(
                         observations,
                         event_mjd=event_mjd,
-                        peak_abs_mag=float(params.get("peak_abs_mag", -16.0)),
+                        peak_abs_mag=_as_float(params.get("peak_abs_mag"), -16.0),
                         fade_rate=float(params.get("fade_rate_mag_per_day", 0.0)),
                     )
                     cov3d = skymap.coverage_2d_3d(
@@ -560,7 +531,7 @@ def run_from_skyportal_inputs(
 
         if observations and _as_bool(params.get("run_simulation"), True):
             store, _ = _build_survey_store(survey_sim, params, observations)
-            sim_dict = _run_pipeline(survey_sim, store, params, explicit_keys)
+            sim_dict = _run_pipeline(survey_sim, store, params)
             results["simulation"] = sim_dict
             annotations["survey_sim_efficiency"] = round(sim_dict["efficiency"], 6)
             annotations["survey_sim_n_simulated"] = sim_dict["n_simulated"]
@@ -577,12 +548,12 @@ def run_from_skyportal_inputs(
             "status": "success",
             "message": ", ".join(parts),
             "results": results,
-            "annotations": annotations,
+            "annotations": [{"origin": ANNOTATION_ORIGIN, "data": annotations}],
         }
 
     # population_sim mode
     store, n_obs = _build_survey_store(survey_sim, params, observations)
-    sim_dict = _run_pipeline(survey_sim, store, params, explicit_keys)
+    sim_dict = _run_pipeline(survey_sim, store, params)
     results = {
         "mode": mode,
         "resource_id": resource_id,
@@ -618,5 +589,5 @@ def run_from_skyportal_inputs(
             f"(eff={sim_dict['efficiency']:.4f})"
         ),
         "results": results,
-        "annotations": annotations,
+        "annotations": [{"origin": ANNOTATION_ORIGIN, "data": annotations}],
     }

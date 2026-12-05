@@ -95,12 +95,13 @@ def test_stage_fetches_skymap_and_executed_observations(tmp_path, monkeypatch):
 def test_stage_fetches_observation_plan(tmp_path, monkeypatch):
     def fake_get(url, params=None, headers=None, timeout=None):
         assert url.endswith("/api/observation_plan/42")
+        assert params == {"includePlannedObservations": True}
         return _FakeResp(
             json_data={
                 "data": {
-                    "instrument_name": "Rubin",
                     "observation_plans": [
                         {
+                            "instrument": {"name": "Rubin"},
                             "planned_observations": [
                                 {
                                     "obstime": "2026-12-01T02:00:00",
@@ -108,7 +109,7 @@ def test_stage_fetches_observation_plan(tmp_path, monkeypatch):
                                     "exposure_time": 30,
                                     "field": {"ra": 10.0, "dec": -20.0},
                                 }
-                            ]
+                            ],
                         }
                     ],
                 }

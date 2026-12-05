@@ -15,6 +15,7 @@ import io
 import json
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import requests
 
@@ -150,28 +151,23 @@ def rasterize_fits_skymap(fits_bytes: bytes, nside: int = DEFAULT_SKYMAP_NSIDE) 
     if nside <= 0 or (nside & (nside - 1)) != 0:
         raise ValueError(f"skymap_nside must be a power of 2, got {nside}")
 
-    # Prefer ligo.skymap for multi-order MOC FITS (what GCN/IGWN alerts deliver).
     try:
-        from astropy.table import Table
         from ligo.skymap.bayestar import rasterize
+        from ligo.skymap.io import read_sky_map
+    except ImportError:
+        rasterize = None
 
-        table = Table.read(io.BytesIO(fits_bytes))
-        if "UNIQ" in table.colnames:
-            order = int(np.log2(nside))
-            table = rasterize(table, order=order)
-        cols = {c.upper(): c for c in table.colnames}
-        if "PROB" not in cols:
-            raise ValueError(f"skymap table missing PROB column: {table.colnames}")
+    if rasterize is not None:
+        moc = read_sky_map(io.BytesIO(fits_bytes), moc=True)
+        table = rasterize(moc, order=int(np.log2(nside)))
         out: dict[str, Any] = {
             "nside": np.int64(nside),
-            "prob": np.asarray(table[cols["PROB"]], dtype=np.float64),
+            "prob": np.asarray(table["PROB"], dtype=np.float64),
         }
         for key in ("DISTMU", "DISTSIGMA", "DISTNORM"):
-            if key in cols:
-                out[key.lower()] = np.asarray(table[cols[key]], dtype=np.float64)
+            if key in table.colnames:
+                out[key.lower()] = np.asarray(table[key], dtype=np.float64)
         return out
-    except ImportError:
-        pass
 
     # Fallback for environments with astropy only (flat HEALPix FITS skymaps).
     from astropy.io import fits
@@ -184,6 +180,8 @@ def rasterize_fits_skymap(fits_bytes: bytes, nside: int = DEFAULT_SKYMAP_NSIDE) 
         cols = {c.upper(): c for c in data.names}
         if "UNIQ" in cols:
             raise RuntimeError("multi-order skymap requires ligo.skymap to rasterize")
+        if "PROB" not in cols and "PROBABILITY" in cols:
+            cols["PROB"] = cols["PROBABILITY"]
         if "PROB" not in cols:
             raise ValueError(f"skymap FITS missing PROB column: {data.names}")
         prob = np.asarray(data[cols["PROB"]], dtype=np.float64).ravel()
@@ -216,6 +214,8 @@ def _stage_skymap(
     import numpy as np
 
     url = skymap_url if skymap_url.startswith(("http://", "https://")) else base_url + skymap_url
+    if urlsplit(url).netloc.lower() != urlsplit(base_url).netloc.lower():
+        raise ValueError(f"refusing skymap_url {url!r}: host is not the SkyPortal host")
     resp = requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT_S)
     resp.raise_for_status()
     arrays = rasterize_fits_skymap(resp.content, nside=nside)
@@ -236,16 +236,15 @@ def _fetch_observation_plan(
 ) -> tuple[list[dict], str | None]:
     resp = requests.get(
         f"{base_url}/api/observation_plan/{plan_id}",
+        params={"includePlannedObservations": True},
         headers=headers,
         timeout=REQUEST_TIMEOUT_S,
     )
     resp.raise_for_status()
     data = resp.json().get("data") or {}
     plans = data.get("observation_plans") or []
-    planned = data.get("planned_observations") or []
-    if not planned and plans:
-        planned = plans[0].get("planned_observations") or []
-    instrument = data.get("instrument_name") or (
+    planned = [row for plan in plans for row in plan.get("planned_observations") or []]
+    instrument = ((plans[0].get("instrument") if plans else None) or {}).get("name") or (
         (data.get("allocation") or {}).get("instrument") or {}
     ).get("name")
     obs = []
@@ -281,6 +280,7 @@ def _fetch_executed_observations(
         "endDate": end_iso,
         "observationStatus": str(params.get("observation_status") or "executed"),
         "numPerPage": 1000,
+        "sortBy": "obstime",
     }
     instrument_name = params.get("instrument_name") or params.get("instrument")
     if instrument_name:
@@ -345,10 +345,9 @@ def stage(cfg: dict, inputs: dict, job_dir: Path, log=print) -> list[Path]:
     wants_obs = bool(
         (gcn or plan_id or _as_bool(params.get("stage_observations"), False))
         and not params.get("observations")
-        and not params.get("observations_file")
         and not params.get("survey")
     )
-    wants_skymap = bool(skymap_url and not params.get("skymap") and not params.get("skymap_path"))
+    wants_skymap = bool(skymap_url and not params.get("skymap"))
     if not (wants_obs or wants_skymap):
         return []
 

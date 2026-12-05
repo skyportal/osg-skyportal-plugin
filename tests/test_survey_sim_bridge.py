@@ -178,14 +178,39 @@ def test_mode_resolution_and_precheck():
         == "population_sim"
     )
 
-    assert sb.insufficient_data_reason({"gcn_event": {"dateobs": "2026-12-01T00:00:00"}}) is None
+    gcn = {"dateobs": "2026-12-01T00:00:00"}
+    assert "instrument_name" in sb.insufficient_data_reason({"gcn_event": gcn})
+    assert (
+        sb.insufficient_data_reason(
+            {"gcn_event": gcn, "analysis_parameters": {"instrument_name": "ZTF"}}
+        )
+        is None
+    )
+    assert (
+        sb.insufficient_data_reason(
+            {"gcn_event": gcn, "analysis_parameters": {"observation_plan_id": 7}}
+        )
+        is None
+    )
+    assert "no field of view" in sb.insufficient_data_reason(
+        {"gcn_event": gcn, "analysis_parameters": {"instrument_name": "KPED"}}
+    )
+    assert (
+        sb.insufficient_data_reason(
+            {
+                "gcn_event": gcn,
+                "analysis_parameters": {"instrument_name": "KPED", "hw_ra": 0.1, "hw_dec": 0.1},
+            }
+        )
+        is None
+    )
     assert sb.insufficient_data_reason({"analysis_parameters": {"survey": "ztf_boom"}}) is None
     assert "population_sim requires" in sb.insufficient_data_reason({"analysis_parameters": {}})
     assert "unknown population" in sb.insufficient_data_reason(
         {"analysis_parameters": {"survey": "ztf_boom", "population": "bogus"}}
     )
-    assert "grb_catalog_path" in sb.insufficient_data_reason(
-        {"analysis_parameters": {"survey": "ztf_boom", "population": "grb"}}
+    assert "unknown survey" in sb.insufficient_data_reason(
+        {"analysis_parameters": {"survey": "rubin"}}
     )
 
 
@@ -237,8 +262,9 @@ def test_gcn_efficiency_3d_coverage_and_simulation(tmp_path, monkeypatch):
     assert res["results"]["coverage"]["prob_2d"] == 0.65
     assert res["results"]["coverage"]["prob_3d"] == 0.48
     assert res["results"]["simulation"]["n_simulated"] == 200
-    assert res["annotations"]["survey_sim_prob_3d"] == 0.48
-    assert res["annotations"]["survey_sim_efficiency"] == 0.05
+    assert res["annotations"][0]["origin"] == "survey_sim"
+    assert res["annotations"][0]["data"]["survey_sim_prob_3d"] == 0.48
+    assert res["annotations"][0]["data"]["survey_sim_efficiency"] == 0.05
     assert calls["coverage_2d_3d"]["hw_ra"] == 3.43
     # Fade rate shifts second observation's horizon relative to its deeper limit.
     assert len(calls["coverage_2d_3d"]["obs_d_max"]) == 2
@@ -263,8 +289,8 @@ def test_population_sim_with_imposter_analysis(tmp_path, monkeypatch):
     assert calls["load_ztf_survey"] == {"start": "202501", "end": "202502", "nside": 64}
     assert calls["pipeline"]["model_keys"] == ["Kilonova", "SNIa"]
     assert res["results"]["imposter_analysis"]["purity"] == 0.42
-    assert res["annotations"]["survey_sim_purity"] == 0.42
-    assert res["annotations"]["survey_sim_fdr"] == 0.58
+    assert res["annotations"][0]["data"]["survey_sim_purity"] == 0.42
+    assert res["annotations"][0]["data"]["survey_sim_fdr"] == 0.58
 
 
 def test_wrapper_pins_rayon_and_bundles_callback(tmp_path, monkeypatch):
