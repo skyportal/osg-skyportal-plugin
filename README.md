@@ -116,6 +116,31 @@ uv run python register_analysis_service.py \
     --group-ids 1
 ```
 
+### survey-sim survey efficiency and population simulations
+
+Runs [survey-sim](https://github.com/nuclear-multimessenger-astronomy/survey-sim)
+from its CVMFS container (`/cvmfs/singularity.opensciencegrid.org/nuclear-multimessenger-astronomy/survey-sim:latest`).
+Supports two modes (auto-selected from the payload or set via `mode`):
+
+- **`gcn_efficiency`**: when triggered on a `gcn_event`, `survey_sim_staging.py`
+  downloads and rasterizes the event's localization skymap and fetches the
+  executed observations of `instrument_name` (or a specified `observation_plan_id`)
+  from SkyPortal, then the OSG worker computes 2D/3D skymap coverage and simulated
+  transient detection efficiency.
+- **`population_sim`**: runs `SimulationPipeline` (and optional
+  `KilonovaImposterAnalysis`) over the `ztf_boom` survey (downloaded on the worker)
+  or staged observations.
+
+```bash
+uv run python register_analysis_service.py \
+    --name SURVEY_SIM_OSG --display "survey-sim (OSG)" \
+    --listener-url http://<plugin-host>:7100/analysis/survey_sim_osg \
+    --analysis-type meta_analysis \
+    --input-data-types \
+    --optional-params-json "$(cat examples/survey_sim_osg_parameters.json)" \
+    --group-ids 1
+```
+
 ## How it works
 
 - Submits a wrapper job (e.g. `fiesta_wrapper.py` + `fiesta_bridge.py`) to the OSG AP.

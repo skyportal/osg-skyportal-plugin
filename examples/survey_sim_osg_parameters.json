@@ -1,0 +1,96 @@
+{
+  "wrapper": ["survey_sim"],
+  "singularity_image": [
+    "/cvmfs/singularity.opensciencegrid.org/nuclear-multimessenger-astronomy/survey-sim:latest",
+    "docker://ghcr.io/nuclear-multimessenger-astronomy/survey-sim:latest"
+  ],
+  "mode": ["auto", "gcn_efficiency", "population_sim"],
+  "population": [
+    "kilonova",
+    "fixed_metzger_kn",
+    "snia",
+    "snii",
+    "sniib",
+    "sniax",
+    "tde",
+    "fbot",
+    "csm",
+    "cocoon"
+  ],
+  "populations": {
+    "type": "string",
+    "title": "Populations",
+    "description": "Comma-separated list (e.g. kilonova,snia); overrides the population above."
+  },
+  "model": [
+    "auto",
+    "metzger_kn",
+    "parametric",
+    "bazin",
+    "villar",
+    "tde",
+    "arnett",
+    "afterglow",
+    "blastwave"
+  ],
+  "radiation_model": {"type": "string", "title": "Blastwave radiation model"},
+  "survey": ["", "ztf_boom"],
+  "ztf_start": {"type": "string", "title": "ZTF first month (YYYYMM)", "default": "202401"},
+  "ztf_end": {"type": "string", "title": "ZTF last month (YYYYMM)", "default": "202403"},
+  "observation_plan_id": {"type": "number", "title": "Observation plan request ID"},
+  "instrument_name": {
+    "type": "string",
+    "title": "Instrument name",
+    "description": "Required for gcn_efficiency unless an observation plan is given."
+  },
+  "telescope_name": {"type": "string", "title": "Telescope name"},
+  "hw_ra": {
+    "type": "number",
+    "title": "Field half-width in RA (deg)",
+    "description": "Needed with hw_dec for instruments other than ZTF, Rubin/LSST, DECam, WINTER, GOTO, BlackGEM and ATLAS."
+  },
+  "hw_dec": {"type": "number", "title": "Field half-width in Dec (deg)"},
+  "window_days": {"type": "number", "default": 3.0},
+  "start_offset_days": {"type": "number", "default": 0.0},
+  "end_date": {"type": "string", "title": "End date (ISO)"},
+  "stage_observations": {
+    "type": "boolean",
+    "title": "Fetch SkyPortal observations without a GCN event",
+    "default": false
+  },
+  "start_date": {"type": "string", "title": "Start date (ISO), without a GCN event"},
+  "observation_status": ["executed", "queued"],
+  "localization_cumprob": {"type": "number", "default": 0.95},
+  "default_depth": {"type": "number", "title": "Default 5-sigma depth (mag)", "default": 20.5},
+  "max_observations": {"type": "number", "default": 50000},
+  "skymap_nside": {"type": "number", "default": 128},
+  "n_transients": {"type": "number", "default": 10000},
+  "seed": {"type": "number", "default": 42},
+  "nside": {"type": "number", "title": "Survey index nside", "default": 64},
+  "rate": {"type": "number", "title": "Volumetric rate (Gpc^-3 yr^-1)"},
+  "z_max": {"type": "number", "title": "Maximum redshift"},
+  "peak_abs_mag": {
+    "type": "number",
+    "title": "Peak absolute magnitude",
+    "description": "Leave blank to keep each population's own peak (kilonova, snia, snii, sniib and tde use it when set)."
+  },
+  "mej": {"type": "number", "title": "Ejecta mass (fixed_metzger_kn)"},
+  "vej": {"type": "number", "title": "Ejecta velocity (fixed_metzger_kn)"},
+  "kappa": {"type": "number", "title": "Opacity (fixed_metzger_kn)"},
+  "fade_rate_mag_per_day": {"type": "number", "default": 0.0},
+  "n_samples_3d": {"type": "number", "default": 2000},
+  "run_simulation": {"type": "boolean", "default": true},
+  "min_detections": {"type": "number", "default": 2},
+  "min_bands": {"type": "number", "default": 1},
+  "min_per_band": {"type": "number", "default": 1},
+  "max_timespan_days": {"type": "number", "default": 30.0},
+  "snr_threshold": {"type": "number", "default": 5.0},
+  "require_fast_transient": {"type": "boolean", "default": false},
+  "analyze_imposters": {"type": "boolean", "default": false},
+  "signal_type": {"type": "string", "default": "Kilonova"},
+  "imposter_sys_err": {"type": "number", "default": 0.2},
+  "followup_budget": {"type": "number"},
+  "request_cpus": {"type": "number", "default": 2},
+  "request_memory": {"type": "number", "default": 4096},
+  "max_runtime_seconds": {"type": "number", "default": 1800}
+}
