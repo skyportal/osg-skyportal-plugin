@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sys
 import types
 from dataclasses import dataclass
@@ -64,8 +65,13 @@ def _install_fake_survey_sim(monkeypatch):
             self.source = source
 
         @staticmethod
-        def from_arrays(mjd, ra, dec, depth, bands, nside=64):
-            calls["from_arrays"] = {"n": len(mjd), "bands": list(bands), "nside": nside}
+        def from_arrays(mjd, ra, dec, depth, bands, nside=64, fov_radius_deg=None):
+            calls["from_arrays"] = {
+                "n": len(mjd),
+                "bands": list(bands),
+                "nside": nside,
+                "fov_radius_deg": fov_radius_deg,
+            }
             return FakeSurveyStore(len(mjd), "arrays")
 
         @staticmethod
@@ -131,13 +137,25 @@ def _install_fake_survey_sim(monkeypatch):
             calls["detection"] = kwargs
 
     class FakePipeline:
-        def __init__(self, survey, populations, models, detection, n_transients=100000, seed=42):
+        def __init__(
+            self,
+            survey,
+            populations,
+            models,
+            detection,
+            n_transients=100000,
+            seed=42,
+            skymap=None,
+            trigger_mjd=None,
+        ):
             calls["pipeline"] = {
                 "survey_source": survey.source,
                 "n_populations": len(populations),
                 "model_keys": sorted(models.keys()),
                 "n_transients": n_transients,
                 "seed": seed,
+                "skymap": skymap,
+                "trigger_mjd": trigger_mjd,
             }
             self.n_transients = n_transients
             self.model_keys = list(models.keys())
@@ -269,6 +287,9 @@ def test_gcn_efficiency_3d_coverage_and_simulation(tmp_path, monkeypatch):
     # Fade rate shifts second observation's horizon relative to its deeper limit.
     assert len(calls["coverage_2d_3d"]["obs_d_max"]) == 2
     assert calls["pipeline"]["model_keys"] == ["Kilonova"]
+    assert calls["pipeline"]["skymap"] is not None
+    assert calls["pipeline"]["trigger_mjd"] == 60500.0
+    assert abs(calls["from_arrays"]["fov_radius_deg"] - math.sqrt(4 * 3.43 * 3.43 / math.pi)) < 1e-9
 
 
 def test_population_sim_with_imposter_analysis(tmp_path, monkeypatch):

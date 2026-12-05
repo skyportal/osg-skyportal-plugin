@@ -294,7 +294,12 @@ def _resolve_fov(params: dict, obs_meta: dict) -> tuple[float, float]:
     return hw_ra or dims[0], hw_dec or dims[1]
 
 
-def _build_survey_store(survey_sim: Any, params: dict, observations: list[dict]) -> tuple[Any, int]:
+def _build_survey_store(
+    survey_sim: Any,
+    params: dict,
+    observations: list[dict],
+    fov_radius_deg: float | None = None,
+) -> tuple[Any, int]:
     import numpy as np
 
     nside = _as_int(params.get("nside"), 64)
@@ -307,7 +312,8 @@ def _build_survey_store(survey_sim: Any, params: dict, observations: list[dict])
             dtype=np.float64,
         )
         bands = [str(o.get("band", o.get("filt", "r"))) for o in observations]
-        store = survey_sim.SurveyStore.from_arrays(mjd, ra, dec, depth, bands, nside=nside)
+        extra = {} if fov_radius_deg is None else {"fov_radius_deg": fov_radius_deg}
+        store = survey_sim.SurveyStore.from_arrays(mjd, ra, dec, depth, bands, nside=nside, **extra)
         return store, len(observations)
 
     survey = str(params.get("survey") or "").strip().lower()
@@ -386,7 +392,13 @@ def _serialize_rate_summary(rs: Any) -> dict[str, Any]:
     }
 
 
-def _run_pipeline(survey_sim: Any, store: Any, params: dict) -> dict[str, Any]:
+def _run_pipeline(
+    survey_sim: Any,
+    store: Any,
+    params: dict,
+    skymap: Any = None,
+    trigger_mjd: float | None = None,
+) -> dict[str, Any]:
     pop_names = _requested_populations(params)
     model_override = str(params.get("model") or "auto").strip().lower()
 
@@ -399,6 +411,11 @@ def _run_pipeline(survey_sim: Any, store: Any, params: dict) -> dict[str, Any]:
         models.setdefault(transient_type, _build_model(survey_sim, chosen_model, params))
 
     detection = _build_detection(survey_sim, params)
+    placement: dict[str, Any] = {}
+    if skymap is not None:
+        placement["skymap"] = skymap
+    if trigger_mjd is not None:
+        placement["trigger_mjd"] = trigger_mjd
     pipe = survey_sim.SimulationPipeline(
         store,
         populations,
@@ -406,6 +423,7 @@ def _run_pipeline(survey_sim: Any, store: Any, params: dict) -> dict[str, Any]:
         detection,
         n_transients=_as_int(params.get("n_transients"), 10000),
         seed=_as_int(params.get("seed"), 42),
+        **placement,
     )
     sim = pipe.run()
     n_sim = int(sim.n_simulated)
@@ -530,8 +548,20 @@ def run_from_skyportal_inputs(
             results["coverage"] = coverage_dict
 
         if observations and _as_bool(params.get("run_simulation"), True):
-            store, _ = _build_survey_store(survey_sim, params, observations)
-            sim_dict = _run_pipeline(survey_sim, store, params)
+            hw_ra, hw_dec = _resolve_fov(params, obs_meta)
+            store, _ = _build_survey_store(
+                survey_sim,
+                params,
+                observations,
+                fov_radius_deg=math.sqrt(4.0 * hw_ra * hw_dec / math.pi),
+            )
+            sim_dict = _run_pipeline(
+                survey_sim,
+                store,
+                params,
+                skymap=skymap,
+                trigger_mjd=_iso_to_mjd(gcn.get("dateobs")),
+            )
             results["simulation"] = sim_dict
             annotations["survey_sim_efficiency"] = round(sim_dict["efficiency"], 6)
             annotations["survey_sim_n_simulated"] = sim_dict["n_simulated"]
