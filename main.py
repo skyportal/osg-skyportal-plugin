@@ -240,20 +240,32 @@ def get_schedd(cfg: dict, ap: dict | None = None):
     )
 
 
-def ensure_keepalive(cfg: dict) -> None:
-    """Park a placeholder job on the AP, held indefinitely, so the credmon keeps
-    the SciToken fresh for remote submission (OSG workaround, support ticket).
+# OSPool APs remove jobs held for over 30 days, after which the credmon drops
+# the account's SciToken, so the keepalive is replaced well before that.
+_KEEPALIVE_RENEW_S = 7 * 86400
+_KEEPALIVE_CHECK_S = 3600
 
-    Idempotent — no-op if our keepalive job is already queued. Only matters for
-    remote submission; harmless when the plugin runs on the AP. Gated on
-    ``htcondor.keepalive`` so on-AP deployments needn't park a job.
+
+def ensure_keepalive(cfg: dict) -> None:
+    """Park a placeholder job on the AP, held, so the credmon keeps the SciToken
+    fresh for remote submission (OSG workaround, support ticket).
+
+    Once it is older than ``_KEEPALIVE_RENEW_S``, a new one is queued before the
+    old one is removed. Only matters for remote submission; harmless when the
+    plugin runs on the AP. Gated on ``htcondor.keepalive`` so on-AP deployments
+    needn't park a job.
     """
     if not cfg["htcondor"].get("keepalive", False):
         return
     schedd = get_schedd(cfg)
-    existing = list(schedd.query(constraint="SkyPortalKeepalive == true", projection=["ClusterId"]))
-    if existing:
-        log(f"keepalive job already queued (cluster {existing[0]['ClusterId']})")
+    existing = list(
+        schedd.query(
+            constraint="SkyPortalKeepalive == true",
+            projection=["ClusterId", "EnteredCurrentStatus"],
+        )
+    )
+    newest = max((float(ad.get("EnteredCurrentStatus") or 0) for ad in existing), default=None)
+    if newest is not None and time.time() - newest < _KEEPALIVE_RENEW_S:
         return
     htcondor = _htcondor()
     # /bin/true, held on submit: it never runs, it just keeps a job in the queue
@@ -273,6 +285,13 @@ def ensure_keepalive(cfg: dict) -> None:
     )
     cluster = _commit_submit(schedd, sub, spool=False)
     log(f"submitted held keepalive job (cluster {cluster})")
+    if not existing:
+        return
+    stale = " || ".join(f"ClusterId == {int(ad['ClusterId'])}" for ad in existing)
+    try:
+        schedd.act(htcondor.JobAction.Remove, stale, reason="keepalive renewed")
+    except Exception as e:  # noqa: BLE001
+        log(f"could not remove old keepalive job(s): {e!r}")
 
 
 # Default image per wrapper, used only when a request omits singularity_image;
@@ -1672,12 +1691,19 @@ def _poll_group(cfg: dict, schedd, open_keys: list) -> None:
 async def poller_loop(cfg: dict):
     interval = float(cfg["poller"]["interval_seconds"])
     loop = asyncio.get_running_loop()
+    next_keepalive_check = time.time() + _KEEPALIVE_CHECK_S
     while True:
         try:
             # Off the event loop: a hung schedd must not freeze the listener.
             await loop.run_in_executor(_POLL_POOL, poll_once, cfg)
         except Exception as e:  # noqa: BLE001 — poller must outlive any single error
             log(f"poller error: {e!r}")
+        if time.time() >= next_keepalive_check:
+            next_keepalive_check = time.time() + _KEEPALIVE_CHECK_S
+            try:
+                await loop.run_in_executor(_POLL_POOL, ensure_keepalive, cfg)
+            except Exception as e:  # noqa: BLE001
+                log(f"keepalive check failed: {e!r}")
         await asyncio.sleep(interval)
 
 

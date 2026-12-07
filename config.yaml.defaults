@@ -21,9 +21,10 @@ services:
                     # files); set false only if the plugin runs on the AP itself.
                     spool: true
                     # Remote-submission credential keepalive (OSG workaround):
-                    # on startup, park a /bin/true job held indefinitely so the
-                    # credmon keeps the SciToken fresh. Enable for REMOTE
-                    # submission; leave false when the plugin runs on the AP.
+                    # park a /bin/true job held so the credmon keeps the SciToken
+                    # fresh, replaced weekly since the AP removes jobs held over
+                    # 30 days. Enable for REMOTE submission; leave false when the
+                    # plugin runs on the AP.
                     keepalive: false
                 defaults:
                     request_cpus: 1

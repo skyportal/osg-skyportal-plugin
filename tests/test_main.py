@@ -1,6 +1,7 @@
 """Smoke + contract tests against `main` using fake htcondor + baselayer shims."""
 
 import json
+import time
 from unittest.mock import patch
 
 import pytest
@@ -762,6 +763,38 @@ def test_ensure_keepalive_submits_held_marker_job(plugin_cfg, fake_queue, last_s
         # Idempotent: a second call sees the queued job and adds nothing.
         main.ensure_keepalive(plugin_cfg)
         assert len(fake_queue) == 1
+    finally:
+        plugin_cfg["htcondor"].pop("keepalive", None)
+
+
+def test_ensure_keepalive_renews_old_job_before_removing_it(plugin_cfg, fake_queue, monkeypatch):
+    plugin_cfg["htcondor"]["keepalive"] = True
+    old_entered = time.time() - main._KEEPALIVE_RENEW_S - 60
+    fake_queue.append(
+        {
+            "ClusterId": 1,
+            "JobStatus": 5,
+            "SkyPortalKeepalive": True,
+            "EnteredCurrentStatus": old_entered,
+        }
+    )
+    schedd = main.get_schedd(plugin_cfg)
+    real_act = schedd.act
+    queued_at_removal = []
+
+    def act(action, constraint, reason=None):
+        queued_at_removal.append([ad["ClusterId"] for ad in fake_queue])
+        real_act(action, constraint, reason=reason)
+
+    schedd.act = act
+    monkeypatch.setattr(main, "get_schedd", lambda cfg, ap=None: schedd)
+    try:
+        main.ensure_keepalive(plugin_cfg)
+        assert len(fake_queue) == 1
+        new_cluster = fake_queue[0]["ClusterId"]
+        assert new_cluster != 1
+        assert fake_queue[0]["SkyPortalKeepalive"] == "true"
+        assert queued_at_removal == [[1, new_cluster]]
     finally:
         plugin_cfg["htcondor"].pop("keepalive", None)
 
