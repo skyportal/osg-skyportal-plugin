@@ -1,6 +1,8 @@
 """Shared test fixtures: a fake `htcondor` module + the standard plugin config."""
 
+import re
 import sys
+import time
 import types
 from collections.abc import Iterator
 
@@ -43,7 +45,12 @@ class _FakeSubmit:
         _NEXT_CLUSTER_ID[0] += 1
         # JobStatus 1 = idle. Carry SkyPortal* ClassAds onto the queued ad so
         # rehydrate sees the same values it would on a real schedd.
-        ad = {"ClusterId": cid, "JobStatus": 1, "QDate": 1700000000}
+        ad = {
+            "ClusterId": cid,
+            "JobStatus": 1,
+            "QDate": 1700000000,
+            "EnteredCurrentStatus": time.time(),
+        }
         for k, v in self.desc.items():
             if k.startswith("+SkyPortal"):
                 ad[k[1:]] = _strip_classad_quotes(v)
@@ -98,12 +105,17 @@ class _FakeSchedd:
         # Yield from a copy so we don't expose the mutable backing list.
         return list(_FAKE_HISTORY)
 
+    def act(self, action, constraint, reason=None):
+        clusters = {int(c) for c in re.findall(r"ClusterId == (\d+)", constraint)}
+        _FAKE_QUEUE[:] = [ad for ad in _FAKE_QUEUE if ad["ClusterId"] not in clusters]
+
 
 def _install_fake_htcondor():
     mod = types.ModuleType("htcondor")
     mod.Schedd = lambda *a, **k: _FakeSchedd()
     mod.Collector = lambda *a, **k: None
     mod.DaemonTypes = types.SimpleNamespace(Schedd="Schedd")
+    mod.JobAction = types.SimpleNamespace(Remove="Remove")
     mod.Submit = _FakeSubmit
     sys.modules["htcondor"] = mod
 
