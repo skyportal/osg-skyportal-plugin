@@ -159,6 +159,25 @@ def resolve_redshift(payload: dict) -> float | None:
     return _to_float(rows[0].get("redshift"))
 
 
+NGSF_COARSEST_BIN = 30.0
+
+
+def insufficient_data_reason(payload: dict) -> str | None:
+    row, _ = select_spectrum(payload)
+    lam = sorted(
+        w
+        for w, f in zip(_as_floats(row["wavelengths"]), _as_floats(row["fluxes"]))
+        if math.isfinite(w) and math.isfinite(f)
+    )
+    step = min((b - a for a, b in zip(lam, lam[1:])), default=0.0)
+    if step > NGSF_COARSEST_BIN:
+        return (
+            f"The spectrum is sampled every {step:.0f} A or more, coarser than the "
+            f"{NGSF_COARSEST_BIN:.0f} A bins NGSF can fit."
+        )
+    return None
+
+
 def wav_range(payload: dict, row: dict) -> tuple[float, float]:
     params = _params(payload)
     if params.get("wav_range"):
