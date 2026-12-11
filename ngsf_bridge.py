@@ -127,7 +127,10 @@ def select_spectrum(payload: dict) -> tuple[dict, int]:
     return rows[i], i
 
 
-def write_spectrum_ascii(row: dict, path: Path) -> int:
+NGSF_COARSEST_BIN = 30.0
+
+
+def write_spectrum_ascii(row: dict, path: Path, resolution: float = DEFAULTS["resolution"]) -> int:
     """NGSF reads a two-column wavelength/flux ascii file."""
     lam = _as_floats(row["wavelengths"])
     flux = _as_floats(row["fluxes"])
@@ -138,6 +141,20 @@ def write_spectrum_ascii(row: dict, path: Path) -> int:
     if not samples:
         raise ValueError("spectrum has no finite samples")
     samples.sort()
+
+    step = min((b[0] - a[0] for a, b in zip(samples, samples[1:])), default=0.0)
+    if step > max(resolution, NGSF_COARSEST_BIN):
+        grid_step = resolution / 2
+        n = int((samples[-1][0] - samples[0][0]) / grid_step) + 1
+        resampled = []
+        j = 0
+        for i in range(n):
+            w = samples[0][0] + i * grid_step
+            while j + 2 < len(samples) and samples[j + 1][0] < w:
+                j += 1
+            (w0, f0), (w1, f1) = samples[j], samples[j + 1]
+            resampled.append((w, f0 + (f1 - f0) * (w - w0) / (w1 - w0)))
+        samples = resampled
 
     with path.open("w") as fh:
         for w, f in samples:
@@ -374,7 +391,7 @@ def run_from_skyportal_inputs(payload: dict, resource_id: str = "obj", work_dir:
     spectra_dir.mkdir(parents=True, exist_ok=True)
     stem = f"{resource_id}_spec{index}"
     spectrum = spectra_dir / f"{stem}.ascii"
-    n_samples = write_spectrum_ascii(row, spectrum)
+    n_samples = write_spectrum_ascii(row, spectrum, float(params["resolution"]))
 
     z_skyportal = resolve_redshift(payload)
     passes: dict = {}
