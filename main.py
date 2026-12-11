@@ -1086,10 +1086,6 @@ def _insufficient_data_reason(item: dict) -> str | None:
             rows = spectra.strip().splitlines()[1:] if isinstance(spectra, str) else spectra
             if not rows:
                 return "no spectra in payload; the analysis service needs input_data_type 'spectra'"
-            if wrapper == "ngsf":
-                import ngsf_bridge
-
-                return ngsf_bridge.insufficient_data_reason(inputs)
             return None
         if wrapper in ("", "redback", "mosfit"):
             backend = wrapper or str(params.get("backend", "fiesta")).strip().lower()
