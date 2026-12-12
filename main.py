@@ -1805,7 +1805,9 @@ class AnalysisHandler(tornado.web.RequestHandler):
             "callback_method": data["callback_method"],
             "inputs": data["inputs"],
         }
-        reason = _insufficient_data_reason(item)
+        reason = await asyncio.get_running_loop().run_in_executor(
+            None, _insufficient_data_reason, item
+        )
         if reason:
             self.set_status(422)
             self.write({"error": "insufficient_data", "reason": reason})
