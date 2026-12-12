@@ -141,6 +141,34 @@ uv run python register_analysis_service.py \
     --group-ids 1
 ```
 
+### Roman WFI prism and grism spectra
+
+Runs [roman-slitless](https://github.com/skyportal/roman-slitless) from its CVMFS
+container (`/cvmfs/singularity.opensciencegrid.org/skyportal/roman-slitless:latest`)
+on every Roman L2 prism or grism exposure covering the source. The worker reads the
+exposures from MAST with ranged GETs, about 40 MB of each 200 MB file, and queries
+Gaia, 2MASS and the Legacy Surveys itself, so nothing is staged on the plugin host.
+The trace geometry comes from Gaia stars on the same frame and the flux scale is tied
+to 2MASS. Exposures are combined per element and per visit, since a transient changes
+between visits.
+
+Each visit's spectrum is returned in the results as a ready `/api/spectra` body (Å,
+erg/s/cm²/Å) without `instrument_id` or `group_ids`, which differ per instance. A plot
+per visit and annotations (`roman_prism_J_AB`, `roman_prism_snr_per_bin`, ...) for the
+latest visit in each element come with it. Before submitting, the plugin asks MAST
+whether any exposure covers the position and refuses the request if none does.
+Sources dominated by their host need `trace_shift` (see the roman-slitless README).
+
+```bash
+uv run python register_analysis_service.py \
+    --name ROMAN_SLITLESS_OSG --display "Roman prism/grism spectra (OSG)" \
+    --listener-url http://<plugin-host>:7100/analysis/roman_slitless_osg \
+    --analysis-type meta_analysis \
+    --input-data-types \
+    --optional-params-json "$(cat examples/roman_slitless_osg_parameters.json)" \
+    --group-ids 1
+```
+
 ## How it works
 
 - Submits a wrapper job (e.g. `fiesta_wrapper.py` + `fiesta_bridge.py`) to the OSG AP.

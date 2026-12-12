@@ -345,6 +345,9 @@ WRAPPER_DEFAULT_IMAGE = {
     "survey_sim": (
         "/cvmfs/singularity.opensciencegrid.org/nuclear-multimessenger-astronomy/survey-sim:latest"
     ),
+    # roman-slitless (Roman WFI prism/grism extraction, CRDS tables baked in): CVMFS
+    # mirror of ghcr.io/skyportal/roman-slitless:latest; docker:// is the fallback.
+    "roman_slitless": "/cvmfs/singularity.opensciencegrid.org/skyportal/roman-slitless:latest",
 }
 
 # The GW searches pull whole .gwf frame files (O4 hoft frames are ~1.5 GB each,
@@ -360,6 +363,8 @@ WRAPPER_DEFAULT_RESOURCES = {
     "redback": {"request_gpus": 1, "request_memory": 8192},
     # Rayon parallelism and headroom for skymaps / survey HDF5 downloads.
     "survey_sim": {"request_cpus": 2, "request_memory": 4096, "request_disk": 2048},
+    # Up to max_frames full-width cutouts (60-90 MB each) are held in memory at once.
+    "roman_slitless": {"request_cpus": 2, "request_memory": 4096},
 }
 
 # wrapper -> (entrypoint, extra bridge/helper basenames). The single runtime
@@ -384,6 +389,7 @@ WRAPPER_FILES = {
     # resources; ships only the redback bridge (the redback-jax image has no fiesta).
     "redback": ("fiesta_wrapper.py", ["redback_bridge.py"]),
     "survey_sim": ("survey_sim_wrapper.py", ["survey_sim_bridge.py"]),
+    "roman_slitless": ("roman_slitless_wrapper.py", ["roman_slitless_bridge.py"]),
 }
 _FIESTA_FILES = ("fiesta_wrapper.py", ["fiesta_bridge.py", "redback_bridge.py"])
 
@@ -447,6 +453,7 @@ def _stage_wrapper_job(
         "astranet",
         "redback",
         "survey_sim",
+        "roman_slitless",
     ) or params.get("use_wrapper", cfg.get("defaults", {}).get("use_wrapper", False))
     if not use_wrapper:
         return {}, None, []
@@ -588,6 +595,7 @@ def _stage_wrapper_job(
         "aframe",
         "astranet",
         "survey_sim",
+        "roman_slitless",
     )
     if wrapper not in non_jax and jax_cache_dir:
         cache_path = Path(jax_cache_dir).resolve()
@@ -1065,6 +1073,11 @@ def _insufficient_data_reason(item: dict) -> str | None:
             import survey_sim_bridge
 
             return survey_sim_bridge.insufficient_data_reason(inputs)
+        if wrapper == "roman_slitless":
+            import roman_slitless_bridge
+
+            # One MAST query, bounded so a slow archive can't hold the request.
+            return roman_slitless_bridge.insufficient_data_reason(inputs, timeout=10)
         if wrapper == "flare":
             import flare_bridge
 
@@ -1777,6 +1790,8 @@ class AnalysisHandler(tornado.web.RequestHandler):
                     params.setdefault("wrapper", "alma")
                 elif "survey_sim" in name or "survey-sim" in name or "surveysim" in name:
                     params.setdefault("wrapper", "survey_sim")
+                elif "slitless" in name:
+                    params.setdefault("wrapper", "roman_slitless")
                 elif "redback" in name:
                     # Its own named wrapper (own CVMFS image + GPU resources); the
                     # backend selects the redback bridge inside the shared fiesta wrapper.

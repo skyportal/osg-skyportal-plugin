@@ -1128,3 +1128,40 @@ def test_batch_transfer_ships_extra_files_for_survey_sim(
     assert last_submit_desc["+SingularityImage"] == f'"{main.WRAPPER_DEFAULT_IMAGE["survey_sim"]}"'
     assert "$(extra_files)" in last_submit_desc["transfer_input_files"]
     assert last_itemdata[0]["extra_files"] == "," + ",".join(str(p) for p in staged)
+
+
+_ROMAN_WPY = {"obj": {"id": "2026wpy", "ra": 243.8978, "dec": 57.7320}}
+
+
+class TestRomanSlitlessEndpoint(_AppTestCase):
+    def _post(self, covering):
+        from unittest import mock
+
+        import roman_slitless_bridge
+
+        body = {"inputs": _ROMAN_WPY, "callback_url": "http://cb/x", "callback_method": "POST",
+                "resource_id": "2026wpy"}  # fmt: skip
+        with mock.patch.object(
+            roman_slitless_bridge, "covering_exposures", lambda *a, **k: covering
+        ):
+            return self.fetch(
+                "/analysis/roman_slitless_osg",
+                method="POST",
+                body=json.dumps(body),
+                headers={"Authorization": "Bearer secret-test-token"},
+            )
+
+    def test_service_name_routes_to_the_wrapper_and_refuses_no_coverage(self):
+        import roman_slitless_bridge
+
+        r = self._post([])
+        assert r.code == 422
+        assert json.loads(r.body) == {
+            "error": "insufficient_data",
+            "reason": roman_slitless_bridge.NO_COVERAGE,
+        }
+
+    def test_covered_source_is_submitted(self):
+        r = self._post(["r0102206124001002001_0001_wfi04_prism"])
+        assert r.code == 200, r.body
+        assert json.loads(r.body)["status"] == "pending"
