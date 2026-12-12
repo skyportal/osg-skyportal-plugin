@@ -1,0 +1,35 @@
+{
+  "wrapper": ["roman_slitless"],
+  "singularity_image": [
+    "/cvmfs/singularity.opensciencegrid.org/skyportal/roman-slitless:latest",
+    "docker://ghcr.io/skyportal/roman-slitless:latest"
+  ],
+  "elements": ["PRISM,GRISM", "PRISM", "GRISM"],
+  "host_model": ["legacy", "none"],
+  "bin_nm": {"type": "number", "title": "Bin width (nm)", "default": 25},
+  "max_frames": {
+    "type": "number",
+    "title": "Most exposures per element",
+    "description": "The newest exposures are kept when more cover the source.",
+    "default": 24
+  },
+  "epoch_gap_days": {
+    "type": "number",
+    "title": "Visit gap (days)",
+    "description": "Exposures further apart than this become separate spectra rather than one combined spectrum.",
+    "default": 1
+  },
+  "obs_ids": {
+    "type": "string",
+    "title": "Only these exposures",
+    "description": "Comma-separated MAST obs_ids, e.g. r0102206124001002001_0001_wfi04_prism. Leave blank for every exposure covering the source."
+  },
+  "trace_shift": {
+    "type": "number",
+    "title": "Fixed trace offset (pixels)",
+    "description": "Cross-dispersion offset from the WCS position, for a target too faint against its host for the trace to be refined from the data. Leave blank to refine it."
+  },
+  "request_cpus": {"type": "number", "default": 2},
+  "request_memory": {"type": "number", "default": 4096},
+  "max_runtime_seconds": {"type": "number", "default": 3600}
+}
