@@ -20,13 +20,13 @@
   "mask_galaxy_lines": {
     "type": "boolean",
     "title": "Mask host galaxy lines",
-    "description": "Blank the host emission lines. They are placed by redshift, so this needs one: the fit's own, or the value set below. No SN template contains them, so leaving them in puts a large residual where the redshift is decided.",
+    "description": "Blank the host emission lines. They are placed by redshift, so this needs one: the value set below, or else the source's. No SN template contains them, so leaving them in puts a large residual where the redshift is decided.",
     "default": false
   },
   "mask_host_lines_z": {
     "type": "number",
     "title": "Redshift for host line masking",
-    "description": "Where to place the host lines. Leave blank to use the redshift being fitted; set it when scanning redshift freely and the host value is known."
+    "description": "Where to place the host lines. Leave blank to use the source's redshift; the fit fails if the source has none."
   },
   "continuum_order": {
     "type": "number",
