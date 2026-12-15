@@ -232,10 +232,19 @@ def _prepare_tree(root: Path, payload: dict, lo: float, hi: float) -> Path:
             "fritz_token": "",
         }
     )
-    # Host lines are placed by redshift, so masking them needs one. NGSF refuses
-    # the combination rather than masking at the wrong wavelengths.
-    if config["mask_galaxy_lines"] and params.get("mask_host_lines_z") is not None:
-        config["mask_host_lines_z"] = float(params["mask_host_lines_z"])
+    # Host lines are placed by redshift, and the free-redshift scan has none of
+    # its own, so NGSF refuses to mask there without one. The source's redshift
+    # is the host's when the request gives none.
+    if config["mask_galaxy_lines"]:
+        z_host = _to_float(params.get("mask_host_lines_z"))
+        if z_host is None:
+            z_host = resolve_redshift(payload)
+        if z_host is None:
+            raise ValueError(
+                "masking host lines needs a redshift: "
+                "set one on the source or pass mask_host_lines_z"
+            )
+        config["mask_host_lines_z"] = z_host
 
     config_path.write_text(json.dumps(config))
     return tree

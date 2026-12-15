@@ -356,6 +356,34 @@ def test_host_line_redshift_is_only_set_when_masking_asks_for_it(tmp_path, monke
     assert cfg["compute_diagnostics"] == 1
 
 
+@pytest.mark.parametrize("blank", [None, ""])
+def test_host_line_redshift_falls_back_to_the_source_redshift(tmp_path, monkeypatch, blank):
+    """The free-redshift scan has no redshift of its own to mask at."""
+    _fake_ngsf_tree(tmp_path, monkeypatch)
+    payload = _payload(analysis_parameters={"mask_galaxy_lines": 1, "mask_host_lines_z": blank})
+    tree = ngsf_bridge._prepare_tree(tmp_path / "run", payload, 4000.0, 9000.0)
+    cfg = json.loads((tree / "config" / "parameters.json").read_text())
+    assert cfg["mask_host_lines_z"] == 0.127
+
+
+def test_requested_host_line_redshift_wins_over_the_source_redshift(tmp_path, monkeypatch):
+    _fake_ngsf_tree(tmp_path, monkeypatch)
+    payload = _payload(analysis_parameters={"mask_galaxy_lines": 1, "mask_host_lines_z": 0.086})
+    tree = ngsf_bridge._prepare_tree(tmp_path / "run", payload, 4000.0, 9000.0)
+    cfg = json.loads((tree / "config" / "parameters.json").read_text())
+    assert cfg["mask_host_lines_z"] == 0.086
+
+
+def test_host_line_masking_without_any_redshift_fails_before_ngsf_runs(tmp_path, monkeypatch):
+    _fake_ngsf_tree(tmp_path, monkeypatch)
+    payload = _payload(
+        redshift=_csv([{"redshift": ""}], ["redshift"]),
+        analysis_parameters={"mask_galaxy_lines": 1},
+    )
+    with pytest.raises(ValueError, match="needs a redshift"):
+        ngsf_bridge._prepare_tree(tmp_path / "run", payload, 4000.0, 9000.0)
+
+
 def test_compute_diagnostics_can_be_disabled_via_request(tmp_path, monkeypatch):
     _fake_ngsf_tree(tmp_path, monkeypatch)
     payload = {"analysis_parameters": {"compute_diagnostics": 0}}
