@@ -109,6 +109,8 @@ def _write_data_file(payload: dict, outdir: Path) -> tuple[Path, float, list[str
     nondets: list[tuple[float, str, float]] = []
     for row in table:
         filt, mjd = str(row["filter"]), float(row["mjd"])
+        if filt.endswith("MHz"):  # fiesta only reads radio bands named in GHz
+            continue
         mag, magerr = row["mag"], row["magerr"]
         if not (np.ma.is_masked(mag) or np.ma.is_masked(magerr)):
             try:

@@ -16,7 +16,6 @@ import this in a lightweight env (same reason as mosfit_bridge).
 
 from __future__ import annotations
 
-import ast
 import csv
 import io
 import json
@@ -84,7 +83,7 @@ def _as_floats(cell) -> list[float]:
     if isinstance(cell, (list, tuple)):
         return [float(x) for x in cell]
     if isinstance(cell, str):
-        return [float(x) for x in ast.literal_eval(cell)]
+        return [float(x) for x in cell.strip().strip("[]").split(",") if x.strip()]
     raise ValueError(f"cannot read spectrum column of type {type(cell).__name__}")
 
 
