@@ -23,6 +23,7 @@ import uuid
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -128,6 +129,12 @@ _WAITING_DRAIN_S = 10.0
 
 _SUBMIT_RETRIES = 5
 _SUBMIT_RETRY_BASE_S = 120.0
+_SUBMIT_RETRY_MAX_S = 1800.0
+_MIN_RUN_WINDOW_S = 7200.0
+
+
+class ScheddUnreachable(RuntimeError):
+    """No collector could locate the schedd."""
 
 
 def check_caps(cfg: dict, analysis_name: str, resource_id: str | None) -> str | None:
@@ -235,7 +242,7 @@ def get_schedd(cfg: dict, ap: dict | None = None):
                 return htcondor.Schedd(ad)
         except Exception as e:  # noqa: BLE001 — fall through to the next collector
             last_err = e
-    raise RuntimeError(
+    raise ScheddUnreachable(
         f"could not locate schedd {schedd_name!r} via collector(s) {collector_host!r}: {last_err}"
     )
 
@@ -1025,17 +1032,34 @@ def _post_failure_callbacks(items: list[dict], message: str) -> None:
             log(f"failure callback to {url} failed: {e!r}")
 
 
+def _expires_at(item: dict) -> float:
+    """When SkyPortal stops accepting the result; 0 if the request does not say."""
+    try:
+        expiry = datetime.fromisoformat(str(item.get("invalid_after")))
+    except ValueError:
+        return 0.0
+    return (expiry if expiry.tzinfo else expiry.replace(tzinfo=timezone.utc)).timestamp()
+
+
 def _retry_or_fail(items: list[dict], error: Exception) -> None:
     """Put requests whose submit failed back in the waiting list for a later try,
-    and report the failure only once they are out of tries."""
+    and report the failure only once they are out of tries. An unreachable schedd
+    is retried for as long as the analysis stays valid."""
     exhausted = []
+    shutting_down = _SHUTDOWN is not None and _SHUTDOWN.is_set()
     for it in items:
         attempts = it.get("submit_attempts", 0) + 1
-        if attempts > _SUBMIT_RETRIES:
+        retry_at = time.time() + min(
+            _SUBMIT_RETRY_BASE_S * 2 ** (attempts - 1), _SUBMIT_RETRY_MAX_S
+        )
+        outage = (
+            isinstance(error, ScheddUnreachable) and retry_at < _expires_at(it) - _MIN_RUN_WINDOW_S
+        )
+        if shutting_down or (attempts > _SUBMIT_RETRIES and not outage):
             exhausted.append(it)
             continue
         it["submit_attempts"] = attempts
-        it["retry_at"] = time.time() + _SUBMIT_RETRY_BASE_S * 2 ** (attempts - 1)
+        it["retry_at"] = retry_at
         _WAITING.append(it)
     if exhausted:
         _post_failure_callbacks(exhausted, str(error))
@@ -1803,6 +1827,7 @@ class AnalysisHandler(tornado.web.RequestHandler):
             "resource_id": data.get("resource_id"),
             "callback_url": data["callback_url"],
             "callback_method": data["callback_method"],
+            "invalid_after": data.get("invalid_after"),
             "inputs": data["inputs"],
         }
         reason = await asyncio.get_running_loop().run_in_executor(
