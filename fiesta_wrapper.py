@@ -238,6 +238,7 @@ def main() -> int:
         else:
             curves: dict = {}
             medians: dict = {}
+            evidences: dict = {}
             posteriors: dict = {}
             errors: dict = {}
             n_det = None
@@ -252,6 +253,8 @@ def main() -> int:
                         curves[src] = r["model_lightcurve"]
                     if r.get("posterior_medians") is not None:
                         medians[src] = r["posterior_medians"]
+                    if r.get("log_evidence") is not None:
+                        evidences[src] = r["log_evidence"]
                     if r.get("posterior_samples"):
                         posteriors[src] = r["posterior_samples"]
                     if r.get("n_detections") is not None:
@@ -277,7 +280,11 @@ def main() -> int:
                         "n_detections": n_det,  # detections used (run versioning)
                         "results": {
                             "format": "json",
-                            "data": {"models": medians, "errors": errors},
+                            "data": {
+                                "models": medians,
+                                "errors": errors,
+                                **({"log_evidence": evidences} if evidences else {}),
+                            },
                         },
                     },
                 }
