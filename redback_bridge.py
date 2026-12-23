@@ -11,8 +11,7 @@ importable in a bare test env (matches fiesta_bridge).
 
 Fit: redback-jax's class-based ``Likelihood`` builds a JIT-compiled multi-band
 log-likelihood, sampled by ``_sample_posterior``. redback-jax's own
-``run_nested_sampling`` has a fixed NUTS step size: on sharp likelihoods its
-particles stop moving and the posterior collapses onto a few points.
+``run_nested_sampling`` finds the same evidence about ten times slower.
 The overlay light curve is built at the posterior medians (concrete values, so a
 ``PrecomputedSpectraSource`` runs eagerly there).
 
