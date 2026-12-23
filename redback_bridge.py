@@ -10,9 +10,9 @@ dispatches). redback-jax and JAX are imported lazily so this module stays
 importable in a bare test env (matches fiesta_bridge).
 
 Fit: redback-jax's class-based ``Likelihood`` builds a JIT-compiled multi-band
-log-likelihood; we run it through ``run_nested_sampling`` (SMC tempering with NUTS
-mutation, on *mainline* blackjax — same SMC approach fiesta uses, gives a
-log-evidence, avoids the handley-lab NS fork whose old JAX API is incompatible).
+log-likelihood, sampled by ``_sample_posterior``. redback-jax's own
+``run_nested_sampling`` has a fixed NUTS step size: on sharp likelihoods its
+particles stop moving and the posterior collapses onto a few points.
 The overlay light curve is built at the posterior medians (concrete values, so a
 ``PrecomputedSpectraSource`` runs eagerly there).
 
@@ -27,11 +27,10 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-# n_particles/num_mcmc_steps sized for triage-grade OSPool runs: the float64
-# diffrax ODE models are ~1hr/model at the upstream 500/20, tripping the 2h
-# Fiesta_OSG timeout. Both are per-request overridable for a fuller posterior.
-DEFAULTS = {"source": "arnett", "n_particles": 250, "num_mcmc_steps": 10}
+DEFAULTS = {"source": "arnett", "n_particles": 500}
 _CURVE_NPTS = 100
+_MOVES_PER_STAGE = 10
+_MAX_MOVE_STEPS = 200
 # redback/jax_supernovae bandpass registry (register_all_bandpasses). SkyPortal
 # filters are mapped onto these; observations in unmappable bands are dropped
 # (real sources carry multi-survey photometry with many filter names).
@@ -330,6 +329,92 @@ def _model_lightcurve(source: str, fixed: dict, medians: dict, unique_bands, t_g
     return curve
 
 
+def _sample_posterior(loglike, bounds: dict, n_particles: int, seed: int):
+    """Tempered SMC with differential-evolution moves, in logit space where a
+    uniform prior is a standard logistic."""
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+
+    names = list(bounds)
+    lows, highs = np.array([bounds[n] for n in names]).T
+    ndim = len(names)
+    half = max(int(n_particles) // 2, 2 * ndim)
+    n = 2 * half
+    rng = np.random.default_rng(seed)
+
+    batched = jax.jit(
+        jax.vmap(lambda z: loglike(jnp.array(lows + jax.nn.sigmoid(z) * (highs - lows))))
+    )
+
+    def log_likelihood(z):
+        values = np.asarray(batched(z), dtype=float)
+        return np.where(np.isfinite(values), values, -1e30)
+
+    def log_prior(z):
+        return -(np.logaddexp(0, z) + np.logaddexp(0, -z)).sum(axis=1)
+
+    def ess(delta, logl):
+        w = np.exp(delta * (logl - logl.max()))
+        return w.sum() ** 2 / (w**2).sum()
+
+    halves = (slice(0, half), slice(half, n))
+    z = rng.logistic(size=(n, ndim))
+    logl = np.concatenate([log_likelihood(z[part]) for part in halves])
+    temperature, log_evidence, variance, scale = 0.0, 0.0, 0.0, 1.0
+
+    while temperature < 1.0:
+        delta = 1.0 - temperature
+        if ess(delta, logl) < 0.5 * n:
+            low, high = -40.0, np.log(delta)
+            for _ in range(40):
+                middle = 0.5 * (low + high)
+                if ess(np.exp(middle), logl) < 0.5 * n:
+                    high = middle
+                else:
+                    low = middle
+            delta = np.exp(low)
+            temperature += delta
+        else:
+            temperature = 1.0
+        peak = logl.max()
+        weights = np.exp(delta * (logl - peak))
+        log_evidence += delta * peak + np.log(weights.mean())
+        variance += 1.0 / ess(delta, logl) - 1.0 / n
+
+        cumulative = np.cumsum(weights / weights.sum())
+        picks = np.searchsorted(cumulative, (rng.random() + np.arange(n)) / n).clip(0, n - 1)
+        rng.shuffle(picks)
+        z, logl = z[picks], logl[picks]
+        logp = log_prior(z)
+
+        moves = 0.0
+        for _ in range(_MAX_MOVE_STEPS):
+            accepted = 0.0
+            for part, others in (halves, halves[::-1]):
+                pool = z[others]
+                i = rng.integers(half, size=half)
+                j = (i + rng.integers(1, half, size=half)) % half
+                gamma = np.where(rng.random(half) < 0.1, 1.0, scale * 2.38 / np.sqrt(2 * ndim))
+                jitter = 1e-4 * pool.std(axis=0) * rng.normal(size=(half, ndim))
+                proposal = z[part] + gamma[:, None] * (pool[i] - pool[j]) + jitter
+                new_logl, new_logp = log_likelihood(proposal), log_prior(proposal)
+                log_ratio = temperature * (new_logl - logl[part]) + new_logp - logp[part]
+                accept = np.log(rng.random(half)) < log_ratio
+                z[part] = np.where(accept[:, None], proposal, z[part])
+                logl[part] = np.where(accept, new_logl, logl[part])
+                logp[part] = np.where(accept, new_logp, logp[part])
+                accepted += 0.5 * accept.mean()
+            scale = float(np.clip(scale * np.exp(accepted - 0.25), 0.05, 2.0))
+            moves += accepted
+            if moves >= _MOVES_PER_STAGE:
+                break
+
+    theta = lows + (highs - lows) / (1.0 + np.exp(-z))
+    samples = {name: theta[:, k] for k, name in enumerate(names)}
+    return samples, float(log_evidence), float(np.sqrt(max(variance, 0.0)))
+
+
 def run_from_skyportal_inputs(
     payload: dict[str, Any],
     *,
@@ -337,13 +422,12 @@ def run_from_skyportal_inputs(
     resource_id: str = "obj",
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Fit a redback-jax model with SMC nested sampling. Same return contract as
+    """Fit a redback-jax model with tempered SMC. Same return contract as
     fiesta_bridge.run_from_skyportal_inputs."""
     import jax
     import jax.numpy as jnp
     import numpy as np
     from redback_jax.inference import Likelihood, Prior, Uniform
-    from redback_jax.inference.sampler import run_nested_sampling
     from redback_jax.transient import Transient
     from redback_jax.utils import luminosity_distance_cm
 
@@ -419,45 +503,30 @@ def run_from_skyportal_inputs(
         fixed_params=fixed,
         t0_key=reg["t0_key"],
     )
-    # Class likelihood is a JIT'd (ndarray in prior.names order) -> logL; wrap it
-    # for run_nested_sampling's dict convention.
-    log_like_arr = likelihood._make_log_likelihood(prior)
-    names = list(prior.names)
-
-    def loglike(p: dict):
-        return log_like_arr(jnp.array([p[n] for n in names]))
-
-    result = run_nested_sampling(
-        loglike,
-        bounds,
-        n_particles=int(params.get("n_particles", 250)),
-        num_mcmc_steps=int(params.get("num_mcmc_steps", 10)),
-        rng_key=jax.random.PRNGKey(int(seed)),
-        verbose=False,
+    samples, log_evidence, log_evidence_error = _sample_posterior(
+        likelihood._make_log_likelihood(prior), bounds, int(params["n_particles"]), int(seed)
     )
 
-    medians = {name: float(np.median(np.asarray(samp))) for name, samp in result.samples.items()}
+    medians = {name: float(np.median(values)) for name, values in samples.items()}
     t_grid = jnp.linspace(0.1, 60.0, _CURVE_NPTS)
     unique_bands = list(dict.fromkeys(bands))
 
     out: dict[str, Any] = {
         "status": "success",
-        "message": f"redback fit complete (model={source}, sampler=nested-smc, jax={backend})"
+        "message": f"redback fit complete (model={source}, sampler=smc, jax={backend})"
         + (f", T0 fixed to MJD {trigger_time}" if trigger_time is not None else ""),
         "source": source,
         "n_detections": n_det,
         "posterior_medians": medians,
-        "log_evidence": float(result.log_evidence),
-        "log_evidence_error": float(result.log_evidence_error),
+        "log_evidence": log_evidence,
+        "log_evidence_error": log_evidence_error,
     }
     try:
         out["model_lightcurve"] = _model_lightcurve(source, fixed, medians, unique_bands, t_grid)
     except Exception as e:  # noqa: BLE001 — a fit can succeed even if the overlay fails
         out["model_lightcurve"] = None
         out["message"] += f" (overlay unavailable: {e})"
-    out["posterior_samples"] = {
-        name: [float(x) for x in np.asarray(samp)] for name, samp in result.samples.items()
-    }
+    out["posterior_samples"] = {name: values.tolist() for name, values in samples.items()}
 
     # The wrapper attaches this file as the SkyPortal "results" blob (same
     # contract as fiesta_bridge); without json_result_file the fit's numbers
