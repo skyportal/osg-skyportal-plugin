@@ -379,12 +379,17 @@ def run_from_skyportal_inputs(
             "message": f"Not enough detections to fit (need at least 2, have {n_det}).",
         }
 
-    redshift = _resolve_redshift(payload)
-    if redshift is None:
-        redshift = float(params.get("redshift", 0.0))
+    redshift = _resolve_redshift(payload) or float(params.get("redshift") or 0.0)
+    if redshift <= 0:
+        return {
+            "status": "failure",
+            "source": source,
+            "n_detections": n_det,
+            "message": "redback needs a redshift to set the distance, and the source has none.",
+        }
     reg = _model_registry()[source]
     fixed = {**reg["fixed"], **(params.get("fixed_params") or {})}
-    fixed["redshift"] = max(redshift, 1e-4)
+    fixed["redshift"] = redshift
     fixed["lum_dist"] = float(luminosity_distance_cm(fixed["redshift"]))
 
     transient = Transient(
