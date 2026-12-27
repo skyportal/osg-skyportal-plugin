@@ -23,7 +23,8 @@ WPY = {"obj": {"id": "2026wpy", "ra": 243.8978, "dec": 57.7320}}
 
 
 def _votable(rows) -> bytes:
-    table = Table(rows=rows, names=("obs_id", "s_region"), dtype=(str, str))
+    rows = [(name, name.rpartition("_")[2].upper(), region) for name, region in rows]
+    table = Table(rows=rows, names=("obs_id", "filters", "s_region"), dtype=(str, str, str))
     buf = io.BytesIO()
     writeto(from_table(table), buf)
     return buf.getvalue()
@@ -62,10 +63,12 @@ def test_position_comes_from_obj_then_parameters():
     assert rb.source_position({}) == (None, None)
 
 
-def test_parameters_default_to_both_elements_and_the_legacy_host():
+def test_parameters_default_to_both_elements_and_the_best_host_images():
     p = rb.parse_params({})
     assert p["elements"] == ["PRISM", "GRISM"]
-    assert p["host"] == "legacy"
+    assert p["host"] == "auto"
+    for asked, used in (("Legacy", "legacy"), ("roman", "roman"), ("sdss", "auto")):
+        assert rb.parse_params({"analysis_parameters": {"host_model": asked}})["host"] == used
     assert (p["bin_nm"], p["max_frames"], p["trace_shift"]) == (25.0, 24, None)
 
 
@@ -104,11 +107,12 @@ def test_inside_polygon_handles_the_ra_wrap():
 
 
 def test_coverage_keeps_only_footprints_containing_the_source(tap):
-    tap["rows"] = [("in_prism", SQUARE), ("out_grism", SQUARE.replace("9.894", "10.05"))]
+    away = SQUARE.replace("9.894", "10.05")
+    tap["rows"] = [("in_prism", SQUARE), ("out_prism", away), ("in_f129", SQUARE)]
     assert rb.covering_exposures(10.0, 20.0, ["PRISM"], timeout=3) == ["in_prism"]
     q = tap["queries"][0]
     assert q["timeout"] == 3
-    assert "filters IN ('PRISM')" in q["QUERY"] and "calib_level = 2" in q["QUERY"]
+    assert "calib_level = 2" in q["QUERY"]
 
 
 def test_request_without_coverage_is_refused(tap):
@@ -118,7 +122,7 @@ def test_request_without_coverage_is_refused(tap):
 
 
 def test_request_with_coverage_passes(tap):
-    tap["rows"] = [("here", SQUARE)]
+    tap["rows"] = [("here_prism", SQUARE)]
     assert rb.insufficient_data_reason({"obj": {"ra": 10.0, "dec": 20.0}}) is None
 
 
@@ -211,8 +215,12 @@ def fake_roman_slitless(monkeypatch, tmp_path):
     modules = {
         "roman_slitless": types.ModuleType("roman_slitless"),
         "roman_slitless.mast": types.SimpleNamespace(find_exposures=find_exposures),
+        "roman_slitless.host": types.SimpleNamespace(roman_images=None),
         "roman_slitless.pipeline": types.SimpleNamespace(
-            reduce_target=reduce_target, TargetResult=_Result
+            reduce_target=reduce_target,
+            TargetResult=_Result,
+            detection=lambda frames: frames[0].meta.get("detection", 20.0),
+            MIN_DETECTION=5.0,
         ),
         "roman_slitless.plot": types.SimpleNamespace(quicklook=quicklook),
         "roman_slitless.skyportal": types.SimpleNamespace(
@@ -268,6 +276,49 @@ def test_run_returns_one_spectrum_and_plot_per_visit(fake_roman_slitless):
     assert "MJD 61310.00" in fake_roman_slitless["plots"][1]
     assert out["annotations"]["roman_prism_epochs"] == 2
     assert "3 of 3" in out["message"]
+
+
+def test_an_undetected_visit_is_not_offered_for_posting(fake_roman_slitless):
+    """Its exposures are reported as refused, and the plots still pair with the posted spectra."""
+    fake_roman_slitless["exposures"] = [
+        {"obs_id": f"p{i}_prism", "filters": "PRISM", "t_min": i} for i in range(3)
+    ]
+    fake_roman_slitless["frames"] = [
+        _Frame({"element": "PRISM", "mjd_mid": m, "obs_id": f"p{i}_prism", "detection": d})
+        for i, (m, d) in enumerate(((61300.0, -1.4), (61300.01, -1.4), (61310.0, 24.0)))
+    ]
+    out = rb.run_from_skyportal_inputs(WPY, resource_id="2026wpy")
+    assert fake_roman_slitless["reduce"]["host"] == "auto"
+    results = out["results"]
+    assert [s["summary"]["detection"] for s in results["spectra"]] == [24.0]
+    assert [s["summary"]["detection"] for s in results["undetected"]] == [-1.4]
+    assert results["failed"] == dict.fromkeys(
+        ("p0_prism", "p1_prism"), "extract: target not detected (-1.4)"
+    )
+    assert len(out["plot_files"]) == 1 and "MJD 61310.00" in fake_roman_slitless["plots"][0]
+    assert "1 visit(s) without a detection" in out["message"] and "failed" not in out["message"]
+
+
+def test_nothing_detected_still_gives_the_plot(fake_roman_slitless):
+    fake_roman_slitless["exposures"] = [{"obs_id": "a_prism", "filters": "PRISM", "t_min": 1}]
+    fake_roman_slitless["frames"] = [
+        _Frame({"element": "PRISM", "mjd_mid": 1.0, "obs_id": "a_prism", "detection": 2.0})
+    ]
+    out = rb.run_from_skyportal_inputs(WPY, resource_id="2026wpy")
+    assert out["status"] == "success" and out["results"]["spectra"] == []
+    assert len(out["plot_files"]) == 1
+
+
+def test_an_older_image_uses_legacy_and_posts_everything(fake_roman_slitless, monkeypatch):
+    monkeypatch.setitem(sys.modules, "roman_slitless.host", types.SimpleNamespace())
+    monkeypatch.delattr(sys.modules["roman_slitless.pipeline"], "detection")
+    fake_roman_slitless["exposures"] = [{"obs_id": "a_prism", "filters": "PRISM", "t_min": 1}]
+    fake_roman_slitless["frames"] = [
+        _Frame({"element": "PRISM", "mjd_mid": 1.0, "obs_id": "a_prism", "detection": 2.0})
+    ]
+    out = rb.run_from_skyportal_inputs(WPY, resource_id="2026wpy")
+    assert fake_roman_slitless["reduce"]["host"] == "legacy"
+    assert len(out["results"]["spectra"]) == 1
 
 
 def test_wrapper_bundles_plots_results_and_annotations(tmp_path):

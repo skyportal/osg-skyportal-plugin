@@ -5,7 +5,7 @@
     "docker://ghcr.io/skyportal/roman-slitless:latest"
   ],
   "elements": ["PRISM,GRISM", "PRISM", "GRISM"],
-  "host_model": ["legacy", "none"],
+  "host_model": ["auto", "roman", "legacy", "none"],
   "bin_nm": {"type": "number", "title": "Bin width (nm)", "default": 25},
   "max_frames": {
     "type": "number",
