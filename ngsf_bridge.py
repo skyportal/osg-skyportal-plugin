@@ -25,6 +25,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from statistics import median
 
 # A spectrum's wavelengths/fluxes arrive as one big list-repr per CSV cell; lift
 # csv's default 128 KB field cap so large (e.g. NIR) spectra parse.
@@ -141,7 +142,8 @@ def write_spectrum_ascii(row: dict, path: Path, resolution: float = DEFAULTS["re
         raise ValueError("spectrum has no finite samples")
     samples.sort()
 
-    step = min((b[0] - a[0] for a, b in zip(samples, samples[1:])), default=0.0)
+    steps = [b[0] - a[0] for a, b in zip(samples, samples[1:])]
+    step = median(steps) if steps else 0.0
     if step > max(resolution, NGSF_COARSEST_BIN):
         grid_step = resolution / 2
         n = int((samples[-1][0] - samples[0][0]) / grid_step) + 1
