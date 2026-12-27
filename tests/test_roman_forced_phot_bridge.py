@@ -1,10 +1,10 @@
-"""Unit tests for roman_forced_phot_bridge's image selection."""
+"""Unit tests for roman_forced_phot_bridge: the image selection, and roman-phot's part in it."""
 
 from __future__ import annotations
 
+import sys
 import urllib.error
 
-import numpy as np
 import pytest
 
 import roman_forced_phot_bridge as fp
@@ -103,125 +103,134 @@ def test_a_request_that_cannot_work_is_refused_before_submission(monkeypatch):
     assert fp.insufficient_data_reason(payload) is None
 
 
-def star(x, y, flux=1000.0, size=100):
-    yy, xx = np.indices((size, size))
-    return flux * np.exp(-((xx - x) ** 2 + (yy - y) ** 2) / (2 * 0.8**2))
+FAKE_PROGRAM = """#!{python}
+import json, os, sys
+templates = []
+for line in sys.stdin:
+    command, _, path = line.strip().partition(" ")
+    if path:
+        assert os.path.exists(path)
+    name = os.path.basename(path)
+    with open("commands", "a") as f:
+        print(command, name, file=f)
+    if command == "template":
+        templates.append(name)
+    if command != "measure":
+        print(json.dumps({{"image": name, "stars": 40}}), flush=True)
+        continue
+    answer = {answers}[templates[-1] if templates else "none"]
+    if answer is None:
+        sys.exit(3)
+    print(json.dumps(answer), flush=True)
+    templates = []
+"""
 
 
-def test_centroid_finds_the_source_and_ignores_a_brighter_one_out_of_reach():
-    image = star(50.4, 49.7) + star(70.0, 50.0, flux=9000.0)
-    x, y = fp.centroid(image, 50.0, 50.0, reach=5.5)
-    assert (x, y) == (pytest.approx(50.4, abs=0.01), pytest.approx(49.7, abs=0.01))
+def answer(points=(), left_out=(), offset=None):
+    return {
+        "points": list(points),
+        "left_out": list(left_out),
+        "position": [10.0, 60.0] if offset is None else [10.00001, 60.0],
+        "offset": offset,
+    }
 
 
-CALIBRATION = {"s1_cal.asdf": 1.0, "s2_cal.asdf": 1.0, "t1_cal.asdf": 0.8, "t2_cal.asdf": 0.8}
-
-
-def row(sci="s1_cal.asdf", templ="t1_cal.asdf", flux=100.0, **kw):
-    base = {"sci_name": sci, "templ_name": templ, "flux": flux, "flux_err": 5.0, "mjd": 61350.0}
-    stars = {"dzp_star": 0.02, "n_zp_stars": 12, "kernel_sum": 0.8, "star_ratio": 0.8}
-    return {**base, **stars, "success": True, "dq_flag": False, **kw}
-
-
-def test_pairs_of_one_image_are_averaged_and_their_error_is_not_reduced():
-    points, left_out = fp.combine(
-        [row(), row(templ="t2_cal.asdf", flux=110.0)], "F146", CALIBRATION
-    )
-    assert left_out == []
-    assert len(points) == 1
-    assert (points[0]["flux"], points[0]["fluxerr"]) == (105.0, 5.0)
-    assert (points[0]["filter"], points[0]["zp"]) == ("f146", 31.4)
-    assert points[0]["templates"] == ["t1", "t2"]
-
-
-def test_a_template_that_matches_few_images_is_not_used_where_it_matches_by_chance():
-    images = ["s1_cal.asdf", "s2_cal.asdf", "s3_cal.asdf"]
-    calibration = {**CALIBRATION, "s3_cal.asdf": 1.0}
-    good = [row(sci=s) for s in images]
-    chance = row(sci=images[0], templ="t2_cal.asdf", flux=700.0, star_ratio=float("nan"))
-    wrong = [row(sci=s, templ="t2_cal.asdf", flux=700.0, kernel_sum=0.2) for s in images[1:]]
-    points, _ = fp.combine([*good, chance, *wrong], "F158", calibration)
-    assert [p["flux"] for p in points] == [100.0] * 3
-    assert all(p["templates"] == ["t1"] for p in points)
-
-
-def test_too_few_stars_in_one_image_is_no_matter_once_others_vouch_for_the_template():
-    alone = row(star_ratio=float("nan"))
-    assert fp.combine([alone], "F158", CALIBRATION)[0] == []
-    points, left_out = fp.combine([alone, row(sci="s2_cal.asdf")], "F158", CALIBRATION)
-    assert (len(points), left_out) == (2, [])
-
-
-@pytest.mark.parametrize(
-    ("bad", "why"),
-    [
-        ({"success": False, "flux": float("nan")}, "subtraction failed"),
-        ({"dzp_star": -0.8}, "zero point"),
-        ({"kernel_sum": 0.4}, "no earlier image matches"),
-        ({"star_ratio": 54.5}, "no earlier image matches"),
-        ({"dq_flag": True}, "bad pixels"),
-        ({"success": False, "flux": float("nan"), "dq_flag": True}, "bad pixels"),
-    ],
-)
-def test_an_unusable_exposure_is_left_out_with_the_reason(bad, why):
-    points, left_out = fp.combine([row(**bad), row(sci="s2_cal.asdf")], "F146", CALIBRATION)
-    assert [p["obs_id"] for p in points] == ["s2"]
-    assert len(left_out) == 1 and left_out[0].startswith("s1:") and why in left_out[0]
-
-
-def test_an_exposure_without_a_psf_says_so():
-    failed = row(success=False, flux=float("nan"))
-    points, left_out = fp.combine([failed], "F146", CALIBRATION, {"s1_cal.asdf"})
-    assert points == [] and "too few stars" in left_out[0]
+def point(name, templates, **kw):
+    base = {"image": name, "band": "F146", "mjd": 61350.0, "flux": 100.0, "error": 5.0}
+    return {**base, "zero_point": -0.01234, "stars": 12, "templates": templates, **kw}
 
 
 @pytest.fixture
-def phrosty(monkeypatch):
-    calls = []
-    monkeypatch.setattr(fp, "download", lambda i, folder: _touch(folder / fp.file_name(i)))
-    monkeypatch.setattr(fp, "cut_out", lambda *a: ("area", 1.0))
-    monkeypatch.setattr(fp, "flat_area", lambda source, target: target.touch())
-    monkeypatch.setattr(fp, "run_phrosty", lambda ra, dec, *a: calls.append((ra, dec)) or [])
-    return calls
+def roman_phot(monkeypatch, tmp_path):
+    """Puts a program in roman-phot's place that gives these answers by the last template's name."""
+    monkeypatch.chdir(tmp_path)
+
+    def download(image, folder):
+        path = folder / fp.file_name(image)
+        path.touch()
+        return path
+
+    monkeypatch.setattr(fp, "download", download)
+
+    def install(answers):
+        program = tmp_path / "roman-phot"
+        program.write_text(FAKE_PROGRAM.format(python=sys.executable, answers=repr(answers)))
+        program.chmod(0o755)
+        monkeypatch.setattr(fp, "PROGRAM", str(program))
+
+    return install
 
 
-def _touch(path):
-    path.touch()
-    return path
+EXPOSURE, EARLY, LATER = image(9.0), image(0.0), image(5.0)
+SCI, T0, T1 = (fp.file_name(i) for i in (EXPOSURE, EARLY, LATER))
 
 
-def test_the_flux_is_forced_again_where_the_source_is(monkeypatch, tmp_path, phrosty):
-    monkeypatch.setattr(fp, "measured_offset", lambda *a: (0.05, -0.04))
-    out = fp.measure_band(10.0, 60.0, "F146", [image(1.0)], [[image(0.0)]], tmp_path)
-    assert len(phrosty) == 2
-    assert phrosty[1][0] == pytest.approx(10.0 + 0.1 / 3600)
-    assert phrosty[1][1] == pytest.approx(60.0 - 0.04 / 3600)
-    assert out["offset_arcsec"] == 0.064
+def test_the_images_are_handed_over_one_by_one_and_the_answer_is_kept(tmp_path, roman_phot):
+    unusable = {"image": "s2_cal.asdf", "why": "bad pixels under the source"}
+    roman_phot({T0: answer([point(SCI, [T0])], [unusable], offset=0.05678)})
+    out = fp.measure_band(10.0, 60.0, "F146", [EXPOSURE], [[EARLY], [LATER]], tmp_path / "F146")
+    assert (tmp_path / "commands").read_text().split("\n")[:-1] == [
+        f"exposure {SCI}",
+        f"template {T0}",
+        "measure ",
+    ]
+    assert out == {
+        "photometry": [
+            {
+                "mjd": 61350.0,
+                "filter": "f146",
+                "flux": 100.0,
+                "fluxerr": 5.0,
+                "zp": 31.4,
+                "obs_id": EXPOSURE["obs_id"],
+                "zp_stars": 12,
+                "zp_offset": -0.012,
+                "templates": [EARLY["obs_id"]],
+            }
+        ],
+        "left_out": ["s2: bad pixels under the source"],
+        "templates_from": "1858-11-17",
+        "position": {"ra": 10.00001, "dec": 60.0, "measured": True},
+        "offset_arcsec": 0.057,
+    }
+    assert not list((tmp_path / "F146").iterdir())
 
 
-@pytest.mark.parametrize("offset", [None, (0.01, 0.0)])
-def test_one_pass_when_there_is_nothing_to_correct(monkeypatch, tmp_path, phrosty, offset):
-    monkeypatch.setattr(fp, "measured_offset", lambda *a: offset)
-    fp.measure_band(10.0, 60.0, "F146", [image(1.0)], [[image(0.0)]], tmp_path)
-    assert phrosty == [(10.0, 60.0)]
+def test_the_next_visit_is_used_when_the_earliest_is_no_good(tmp_path, roman_phot):
+    unmatched = {"image": SCI, "why": "no template matches it"}
+    roman_phot({T0: answer(left_out=[unmatched]), T1: answer([point(SCI, [T1])])})
+    out = fp.measure_band(10.0, 60.0, "F146", [EXPOSURE], [[EARLY], [LATER]], tmp_path)
+    assert [p["templates"] for p in out["photometry"]] == [[LATER["obs_id"]]]
+    assert (out["left_out"], out["templates_from"]) == ([], "1858-11-22")
+    assert (out["position"]["measured"], out["offset_arcsec"]) == (False, None)
 
 
-@pytest.mark.parametrize("fails", ["does not match", "cannot be read"])
-def test_the_next_visit_is_used_when_the_earliest_is_no_good(monkeypatch, tmp_path, phrosty, fails):
-    early, later = image(0.0), image(5.0)
+def test_a_zero_point_that_could_not_be_checked_is_marked():
+    measured = fp.photometry_point(point(SCI, [T0], zero_point=None, stars=0), "F146")
+    assert (measured["zp_stars"], measured["zp_offset"]) == (0, None)
 
-    def run(ra, dec, band, science, templates, *a):
-        if fails == "cannot be read" and templates == [early]:
-            raise RuntimeError("phrosty failed")
-        scale = 2.0 if templates == [early] else 1.0
-        names = {"sci_name": fp.file_name(science[0]), "templ_name": fp.file_name(templates[0])}
-        return [row(**names, kernel_sum=scale, star_ratio=scale)]
 
-    monkeypatch.setattr(fp, "run_phrosty", run)
-    monkeypatch.setattr(fp, "measured_offset", lambda *a: None)
-    out = fp.measure_band(10.0, 60.0, "F146", [image(9.0)], [[early], [later]], tmp_path)
-    assert out["photometry"][0]["templates"] == [later["obs_id"]]
-    assert out["templates_from"] == "1858-11-22"
+def test_a_failed_download_leaves_the_other_images(monkeypatch, tmp_path, roman_phot):
+    works = fp.download
+
+    def download(image, folder):
+        if image["mjd"] in (0.0, 8.0):
+            raise urllib.error.HTTPError("https://example.org", 404, "Not Found", {}, None)
+        return works(image, folder)
+
+    monkeypatch.setattr(fp, "download", download)
+    roman_phot({"none": answer(), T1: answer([point(SCI, [T1])])})
+    science = [image(8.0), EXPOSURE]
+    out = fp.measure_band(10.0, 60.0, "F146", science, [[EARLY], [LATER]], tmp_path)
+    assert len(out["photometry"]) == 1
+    assert len(out["left_out"]) == 1
+    assert out["left_out"][0].startswith(image(8.0)["obs_id"]) and "404" in out["left_out"][0]
+
+
+def test_a_crash_of_the_program_is_an_error(tmp_path, roman_phot):
+    roman_phot({T0: None})
+    with pytest.raises(RuntimeError, match="exit code 3"):
+        fp.measure_band(10.0, 60.0, "F146", [EXPOSURE], [[EARLY]], tmp_path)
 
 
 def test_one_failed_band_leaves_the_others(monkeypatch, tmp_path):
@@ -272,48 +281,3 @@ def test_a_measured_position_is_used_for_the_next_filter(monkeypatch, tmp_path):
     }
     fp.run_from_skyportal_inputs(payload, work_dir=tmp_path)
     assert asked == [("F129", 10.0), ("F146", 10.00001), ("F158", 10.00001)]
-
-
-def test_an_exposure_with_no_matched_stars_is_kept_and_marked():
-    points, left_out = fp.combine([row(dzp_star=0.0, n_zp_stars=0)], "F146", CALIBRATION)
-    assert left_out == [] and points[0]["zp_stars"] == 0
-
-
-def test_galaxies_are_not_used_for_the_psf():
-    np = pytest.importorskip("numpy")
-    rng = np.random.default_rng(2)
-    image = rng.normal(0, 0.01, (400, 400))
-    yy, xx = np.indices(image.shape)
-    grid = [(x, y) for x in range(30, 380, 30) for y in range(30, 380, 30)]
-    xs, ys = (np.array(v) + rng.uniform(-0.5, 0.5, len(grid)) for v in zip(*grid))
-    is_star = rng.random(len(grid)) < 0.35
-    sigma = np.where(is_star, 0.9, rng.uniform(1.3, 4.0, len(grid)))
-    for x, y, width in zip(xs, ys, sigma):
-        image += 50 / width**2 * np.exp(-((xx - x) ** 2 + (yy - y) ** 2) / 2 / width**2)
-    used = fp.on_star_line(image, xs, ys)
-    assert not (used & ~is_star).any()
-    assert used.sum() > 0.8 * is_star.sum()
-
-
-def test_a_long_request_is_split_and_every_image_measured_once(monkeypatch, tmp_path):
-    batches = []
-
-    def run(ra, dec, band, science, templates, work, area, products):
-        batches.append(science)
-        return [row(sci=i) for i in science]
-
-    monkeypatch.setattr(fp, "run_phrosty", run)
-    images = [f"s{n}" for n in range(30)]
-    rows = fp.run_batches(10.0, 60.0, "F146", images, ["t1"], tmp_path, tmp_path / "area")
-    assert [len(b) for b in batches] == [10, 10, 10]
-    assert sorted(r["sci_name"] for r in rows) == sorted(images)
-
-
-def test_a_failed_download_names_the_image_and_the_error(monkeypatch, tmp_path):
-    def download(image, folder):
-        raise urllib.error.HTTPError("https://example.org", 404, "Not Found", {}, None)
-
-    monkeypatch.setattr(fp, "download", download)
-    science = [image(1.0)]
-    with pytest.raises(RuntimeError, match=f"{fp.file_name(science[0])}.*404"):
-        fp.measure_band(10.0, 60.0, "F146", science, [[image(0.0)]], tmp_path)

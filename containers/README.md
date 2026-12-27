@@ -166,3 +166,10 @@ free-redshift scan over z=0–0.15 is ~4.5 min on one core, the fixed-z refits a
 ~2 s each, and peak RSS is ~420 MB. NGSF is single-threaded numpy with no
 multiprocessing, so `request_cpus: 1`; the stock `request_memory: 2048` and
 `max_runtime_seconds: 3600` are both comfortable.
+
+## roman-phot image (`roman-phot.def`)
+
+The Roman forced photometry runs `roman-phot`, a program from
+[boom-astro/sfft-rs](https://github.com/boom-astro/sfft-rs/tree/main/roman) that needs no
+data files; the image adds astropy and requests for the bridge. Build + stage exactly like
+the fiesta image, with `--build-arg ref=<commit>` to pin the version.

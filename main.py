@@ -355,8 +355,8 @@ WRAPPER_DEFAULT_IMAGE = {
     # roman-slitless (Roman WFI prism/grism extraction, CRDS tables baked in): CVMFS
     # mirror of ghcr.io/skyportal/roman-slitless:latest; docker:// is the fallback.
     "roman_slitless": "/cvmfs/singularity.opensciencegrid.org/skyportal/roman-slitless:latest",
-    # The SN PIT's phrosty (Roman difference imaging and forced photometry).
-    "roman_forced_phot": "osdf:///ospool/ap41/data/michael.coughlin/phrosty-20261227b.sif",
+    # roman-phot (Roman difference imaging and forced photometry), from containers/roman-phot.def.
+    "roman_forced_phot": "osdf:///ospool/ap41/data/michael.coughlin/roman-phot-20261227.sif",
 }
 
 # The GW searches pull whole .gwf frame files (O4 hoft frames are ~1.5 GB each,
@@ -374,12 +374,12 @@ WRAPPER_DEFAULT_RESOURCES = {
     "survey_sim": {"request_cpus": 2, "request_memory": 4096, "request_disk": 2048},
     # Up to max_frames full-width cutouts (60-90 MB each) are held in memory at once.
     "roman_slitless": {"request_cpus": 2, "request_memory": 4096},
-    # Cutouts keep phrosty off GPUs; each image is 200 MB until it is cut.
+    # Each image takes 10 MB of memory once read, and 200 MB of disk until then.
     "roman_forced_phot": {
-        "request_cpus": 2,
-        "request_memory": 8192,
-        "request_disk": 12288,
-        "max_runtime_seconds": 28800,
+        "request_cpus": 1,
+        "request_memory": 2048,
+        "request_disk": 4096,
+        "max_runtime_seconds": 14400,
     },
 }
 

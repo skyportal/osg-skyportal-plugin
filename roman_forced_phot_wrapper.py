@@ -1,5 +1,5 @@
 """
-Roman forced photometry wrapper — runs inside the phrosty image on an OSG worker.
+Roman forced photometry wrapper — runs inside the roman-phot image on an OSG worker.
 
 Same contract as roman_slitless_wrapper: ``inputs.json`` in, SkyPortal's
 analysis-callback JSON on stdout and optionally in ``$OSDF_OUTPUT_URL``. The
@@ -16,29 +16,13 @@ from pathlib import Path
 
 from roman_slitless_wrapper import bundle_for_skyportal, load_inputs, upload
 
-# Where the image keeps the STPSF data that normalises the star-built PSF.
-IMAGE_STPSF_PATH = "/opt/stpsf-data"
-
 
 def runtime_env(work: Path) -> None:
-    """Writable caches in the sandbox and the math libraries pinned to the slot's cores."""
-    for name, folder in {
-        "HOME": "home",
-        "XDG_CONFIG_HOME": "config",
-        "XDG_CACHE_HOME": "cache",
-        "MPLCONFIGDIR": "matplotlib",
-        "CRDS_PATH": "crds",
-    }.items():
-        path = work / folder
-        path.mkdir(exist_ok=True)
-        os.environ[name] = str(path)
-    os.environ.setdefault("CRDS_SERVER_URL", "https://roman-crds.stsci.edu")
-    os.environ.setdefault("MPLBACKEND", "Agg")
-    os.environ.setdefault("STPSF_PATH", IMAGE_STPSF_PATH)
-    cpus = os.environ.get("OSG_NUM_CPUS")
-    if cpus:
-        for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
-            os.environ[name] = str(cpus)
+    """A writable home for astropy, and roman-phot kept to the slot's cores."""
+    home = work / "home"
+    home.mkdir(exist_ok=True)
+    os.environ["HOME"] = str(home)
+    os.environ["RAYON_NUM_THREADS"] = os.environ.get("OSG_NUM_CPUS", "1")
 
 
 def run(inputs: dict) -> dict:

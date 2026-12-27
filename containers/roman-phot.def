@@ -1,0 +1,30 @@
+# roman-phot (Roman difference imaging and forced photometry, the roman/ crate of
+# boom-astro/sfft-rs) with what roman_forced_phot_bridge.py imports.
+#
+#   apptainer build --fakeroot --mksquashfs-args "-processors 1" roman-phot.sif roman-phot.def
+Bootstrap: docker
+From: rust:1.91-bullseye
+Stage: build
+
+%arguments
+    ref=main
+
+%post
+    set -e
+    git clone https://github.com/boom-astro/sfft-rs /src
+    cd /src
+    git checkout {{ ref }}
+    cargo build --release --locked -p roman-phot
+
+Bootstrap: docker
+From: python:3.12-slim
+Stage: final
+
+%files from build
+    /src/target/release/roman-phot /usr/local/bin/roman-phot
+
+%post
+    set -e
+    pip install --no-cache-dir astropy requests
+    roman-phot 0 0 </dev/null
+    python3 -c "import requests; from astropy.io.votable import parse_single_table"

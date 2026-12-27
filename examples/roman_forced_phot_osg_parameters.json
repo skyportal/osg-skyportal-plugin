@@ -21,7 +21,7 @@
     "description": "The newest visits are kept.",
     "default": 6
   },
-  "request_cpus": {"type": "number", "default": 2},
-  "request_memory": {"type": "number", "default": 8192},
-  "max_runtime_seconds": {"type": "number", "default": 28800}
+  "request_cpus": {"type": "number", "default": 1},
+  "request_memory": {"type": "number", "default": 2048},
+  "max_runtime_seconds": {"type": "number", "default": 14400}
 }
