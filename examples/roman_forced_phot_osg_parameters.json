@@ -3,7 +3,7 @@
   "start_date": {
     "type": "string",
     "title": "First date to measure (UT)",
-    "description": "The newest images before this date are subtracted, so it must come before the transient appeared."
+    "description": "The dates choose which images are measured. The earliest usable images of the position are subtracted from them, whatever the dates."
   },
   "end_date": {
     "type": "string",

@@ -1,7 +1,7 @@
 """Roman WFI forced photometry of a source: difference imaging with the SN PIT's phrosty.
 
-For each band, one exposure per visit inside the requested dates is differenced
-against images from before them, and the PSF flux is measured at the source's
+For each band, two exposures of each visit inside the requested dates are differenced
+against the earliest images of the position, and the PSF flux is measured at the source's
 position. Only a cutout around the source is used, which fits an ordinary CPU
 slot; the whole detector needs a 40 GB GPU. L2 positions and catalogued
 positions can disagree, so a source bright enough to centre on is measured
@@ -20,6 +20,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ProcessPoolExecutor
+from datetime import date, timedelta
 from pathlib import Path
 
 from roman_slitless_bridge import _list, _number, _vertices, source_position
@@ -30,6 +31,8 @@ BANDS = ("F062", "F087", "F106", "F129", "F146", "F158", "F184", "F213")
 
 DEFAULT_MAX_VISITS = 6
 MAX_TEMPLATES = 2
+# Some early images are off in position or calibration; the next visit's are then tried.
+MAX_TEMPLATE_VISITS = 3
 VISIT_GAP_DAYS = 0.5
 # Dithered exposures put the source on different pixels, so one bad pixel does not lose the visit.
 EXPOSURES_PER_VISIT = 2
@@ -165,25 +168,26 @@ def place(image: dict) -> tuple:
 def select_images(
     images: list[dict], start: float, end: float, max_visits: int
 ) -> tuple[dict, dict]:
-    """({band: (science, templates)}, {band: why it has none}).
+    """({band: (science, templates to try in turn)}, {band: why it has none}).
 
-    Science images come from the newest max_visits visits in [start, end]; templates from the newest
-    visits before start.
+    Science images come from the newest max_visits visits in [start, end]. Templates come from the
+    band's earliest visits, whatever the dates, as those are the likeliest to predate the source.
     """
     chosen, refused = {}, {}
     for band in sorted({image["band"] for image in images}):
         mine = [image for image in images if image["band"] == band]
-        science = visits([i for i in mine if start <= i["mjd"] <= end])[-max_visits:]
-        templates = visits([i for i in mine if i["mjd"] < start])[-MAX_TEMPLATES:]
+        asked = [i for i in mine if start <= i["mjd"] <= end]
+        if not asked:
+            continue
+        every = visits(mine)
+        science = visits([i for i in asked if i["mjd"] > every[0][-1]["mjd"]])[-max_visits:]
         if not science:
+            refused[band] = "no image from before the requested ones to subtract"
             continue
-        if not templates:
-            refused[band] = "no image from before the start date to subtract"
-            continue
-        per_visit = MAX_TEMPLATES // len(templates)
+        earlier = [visit for visit in every if visit[-1]["mjd"] < science[0][0]["mjd"]]
         chosen[band] = (
             [i for visit in science for i in best(visit, EXPOSURES_PER_VISIT)],
-            [i for visit in templates for i in best(visit, per_visit)],
+            [best(visit, MAX_TEMPLATES) for visit in earlier[:MAX_TEMPLATE_VISITS]],
         )
     return chosen, refused
 
@@ -491,9 +495,30 @@ def centroid(image, x: float, y: float, reach: float):
     return (cx, cy) if fit.x[0] > 0 and math.hypot(cx - x, cy - y) <= reach else None
 
 
-def template_matches(row: dict, calibration: dict[str, float]) -> bool:
+def shows_same_sky(row: dict, calibration: dict[str, float]) -> bool:
+    """Whether the kernel and the stars both scale the template as the two calibrations say."""
     expected = calibration[str(row["templ_name"])] / calibration[str(row["sci_name"])]
-    return abs(row["kernel_sum"] / expected - 1) <= MAX_SCALE_ERROR
+    ratios = [row["kernel_sum"]]
+    # NaN with too few stars to compare.
+    if math.isfinite(row["star_ratio"]):
+        ratios.append(row["star_ratio"])
+    return all(abs(ratio / expected - 1) <= MAX_SCALE_ERROR for ratio in ratios)
+
+
+def matching(rows: list[dict], calibration: dict[str, float]) -> list[dict]:
+    """The usable pairs that show the same sky, from templates that can be trusted.
+
+    A template whose coordinates are wrong can still match an image by chance, so it must match
+    at least half of them, and its stars must have been compared in one that it matches.
+    """
+    pairs = [(r, shows_same_sky(r, calibration)) for r in rows if usable(r)]
+    trusted = set()
+    for name in {str(r["templ_name"]) for r, _ in pairs}:
+        mine = [(r, same) for r, same in pairs if str(r["templ_name"]) == name]
+        compared = any(same and math.isfinite(r["star_ratio"]) for r, same in mine)
+        if compared and 2 * sum(same for _, same in mine) >= len(mine):
+            trusted.add(name)
+    return [r for r, same in pairs if same and str(r["templ_name"]) in trusted]
 
 
 def combine(
@@ -505,11 +530,12 @@ def combine(
     """
     points, left_out = [], []
     by_image: dict[str, list[dict]] = {}
+    matches = matching(rows, calibration)
     for row in rows:
         by_image.setdefault(str(row["sci_name"]), []).append(row)
     for name, pairs in by_image.items():
         measured = [r for r in pairs if usable(r)]
-        matched = [r for r in measured if template_matches(r, calibration)]
+        matched = [r for r in matches if str(r["sci_name"]) == name]
         good = [r for r in matched if abs(r["dzp_star"]) <= MAX_ZP_OFFSET and not r["dq_flag"]]
         label = name.removesuffix("_cal.asdf")
         if not good:
@@ -559,16 +585,31 @@ def cut_out_all(images, ra: float, dec: float, work: Path, area: Path) -> dict[s
     return calibration
 
 
-def measure_band(ra, dec, band, science, templates, work: Path) -> dict:
-    """Photometry of one band, forced a second time where the source is if that differs."""
+def prepare(images, ra: float, dec: float, work: Path, area: Path) -> dict[str, float]:
+    """cut_out_all in a process of its own, which gives back the 1.5 GB that making PSFs takes."""
+    with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("fork")) as pool:
+        return pool.submit(cut_out_all, images, ra, dec, work, area).result()
+
+
+def measure_band(ra, dec, band, science, choices, work: Path) -> dict:
+    """Photometry of one band against the first of the template choices that matches the sky.
+
+    The flux is forced a second time where the source is, if that differs.
+    """
     (work / "cutouts").mkdir(parents=True, exist_ok=True)
     area = work / "area.asdf"
-    # Making the PSFs leaves 1.5 GB in use, which a process of its own gives back before phrosty.
-    with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("fork")) as pool:
-        images = (*science, *templates)
-        calibration = pool.submit(cut_out_all, images, ra, dec, work, area).result()
-    rows = run_batches(ra, dec, band, science, templates, work, area)
-    matched = [r for r in rows if usable(r) and template_matches(r, calibration)]
+    calibration = prepare(science, ra, dec, work, area)
+    for templates in choices:
+        try:
+            calibration |= prepare(templates, ra, dec, work, area)
+            rows = run_batches(ra, dec, band, science, templates, work, area)
+        except RuntimeError:
+            if templates is choices[-1]:
+                raise
+            continue
+        matched = matching(rows, calibration)
+        if matched:
+            break
     offset = measured_offset(matched, work / "products", ra, dec)
     if offset is not None and math.hypot(*offset) > MIN_OFFSET_ARCSEC:
         ra += offset[0] / 3600 / math.cos(math.radians(dec))
@@ -581,9 +622,14 @@ def measure_band(ra, dec, band, science, templates, work: Path) -> dict:
     return {
         "photometry": points,
         "left_out": left_out,
+        "templates_from": iso_date(templates[0]["mjd"]),
         "position": {"ra": ra, "dec": dec, "measured": offset is not None},
         "offset_arcsec": None if offset is None else round(math.hypot(*offset), 3),
     }
+
+
+def iso_date(mjd: float) -> str:
+    return (date(1858, 11, 17) + timedelta(days=int(mjd))).isoformat()
 
 
 def run_from_skyportal_inputs(payload: dict, resource_id: str = "obj", work_dir=".") -> dict:
@@ -599,9 +645,9 @@ def run_from_skyportal_inputs(payload: dict, resource_id: str = "obj", work_dir=
 
     photometry, bands, failed = [], {}, dict(refused)
     root = Path(work_dir).resolve()
-    for band, (science, templates) in chosen.items():
+    for band, (science, choices) in chosen.items():
         try:
-            result = measure_band(ra, dec, band, science, templates, root / band)
+            result = measure_band(ra, dec, band, science, choices, root / band)
         except Exception as e:  # noqa: BLE001 — one band's failure leaves the others
             failed[band] = str(e)
             continue
@@ -615,7 +661,8 @@ def run_from_skyportal_inputs(payload: dict, resource_id: str = "obj", work_dir=
         return {"status": "failure", "message": "No usable measurement. " + "; ".join(notes)}
     skipped = sum(len(result["left_out"]) for result in bands.values())
     measured = {point["filter"].upper() for point in photometry}
-    message = f"{len(photometry)} Roman flux(es) in {', '.join(sorted(measured))}"
+    against = [f"{bands[band]['templates_from']} ({band})" for band in sorted(measured)]
+    message = f"{len(photometry)} Roman flux(es) measured against images from {', '.join(against)}"
     if skipped:
         message += f"; {skipped} exposure(s) left out"
     without = sorted({*bands, *failed} - measured)

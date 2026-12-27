@@ -44,13 +44,27 @@ def test_edge_distance_is_signed():
     assert fp.edge_distance(SQUARE, 10.0, 20.2) == pytest.approx(-0.1, abs=1e-6)
 
 
-def test_two_images_of_each_newest_visit_and_the_latest_earlier_templates():
-    images = [image(m) for m in (100.0, 110.0, 120.0, 130.0, 131.0, 131.001, 131.002, 140.0, 200.0)]
+def mjds(images):
+    return [i["mjd"] for i in images]
+
+
+def test_the_newest_visits_are_measured_against_the_earliest():
+    times = (100.0, 100.01, 100.02, 110.0, 120.0, 121.0, 130.0, 131.0, 131.001, 131.002, 140.0)
+    images = [image(m) for m in (*times, 200.0)]
     chosen, refused = fp.select_images(images, 125.0, 150.0, max_visits=2)
-    science, templates = chosen["F146"]
-    assert [i["mjd"] for i in science] == [131.0, 131.001, 140.0]
-    assert [i["mjd"] for i in templates] == [110.0, 120.0]
+    science, choices = chosen["F146"]
+    assert mjds(science) == [131.0, 131.001, 140.0]
+    assert [mjds(c) for c in choices] == [[100.0, 100.01], [110.0], [120.0]]
     assert refused == {}
+
+
+def test_templates_do_not_depend_on_the_dates():
+    images = [image(m) for m in (100.0, 110.0, 120.0, 130.0, 140.0)]
+    for start, end, measured in ((0.0, 1e6, [110.0, 120.0, 130.0, 140.0]), (135.0, 150.0, [140.0])):
+        science, choices = fp.select_images(images, start, end, max_visits=9)[0]["F146"]
+        assert mjds(science) == measured
+        assert mjds(choices[0]) == [100.0]
+        assert max(mjds(choices[-1])) < measured[0]
 
 
 def test_long_exposures_come_first_then_central_ones():
@@ -69,12 +83,6 @@ def test_the_second_image_holds_the_source_elsewhere_on_the_detector():
     assert [i["mjd"] for i in fp.best(visit[:2], 2)] == [100.0, 100.1]
 
 
-def test_a_single_earlier_visit_gives_both_templates():
-    images = [image(m) for m in (110.0, 110.01, 110.02, 130.0)]
-    _, templates = fp.select_images(images, 125.0, 150.0, max_visits=2)[0]["F146"]
-    assert [i["mjd"] for i in templates] == [110.0, 110.01]
-
-
 def test_a_band_without_an_earlier_image_is_refused_with_the_reason():
     images = [image(100.0), image(130.0), image(130.0, "F158"), image(90.0, "F129")]
     chosen, refused = fp.select_images(images, 125.0, 150.0, max_visits=5)
@@ -90,7 +98,7 @@ def test_a_request_that_cannot_work_is_refused_before_submission(monkeypatch):
     monkeypatch.setattr(fp, "find_images", lambda *a, **k: [])
     assert fp.insufficient_data_reason(payload) == fp.NO_IMAGES
     monkeypatch.setattr(fp, "find_images", lambda *a, **k: [image(61350.0)])
-    assert "before the start date" in fp.insufficient_data_reason(payload)
+    assert "no image from before" in fp.insufficient_data_reason(payload)
     monkeypatch.setattr(fp, "find_images", lambda *a, **k: [image(61300.0), image(61350.0)])
     assert fp.insufficient_data_reason(payload) is None
 
@@ -111,7 +119,7 @@ CALIBRATION = {"s1_cal.asdf": 1.0, "s2_cal.asdf": 1.0, "t1_cal.asdf": 0.8, "t2_c
 
 def row(sci="s1_cal.asdf", templ="t1_cal.asdf", flux=100.0, **kw):
     base = {"sci_name": sci, "templ_name": templ, "flux": flux, "flux_err": 5.0, "mjd": 61350.0}
-    stars = {"dzp_star": 0.02, "n_zp_stars": 12, "kernel_sum": 0.8}
+    stars = {"dzp_star": 0.02, "n_zp_stars": 12, "kernel_sum": 0.8, "star_ratio": 0.8}
     return {**base, **stars, "success": True, "dq_flag": False, **kw}
 
 
@@ -126,12 +134,31 @@ def test_pairs_of_one_image_are_averaged_and_their_error_is_not_reduced():
     assert points[0]["templates"] == ["t1", "t2"]
 
 
+def test_a_template_that_matches_few_images_is_not_used_where_it_matches_by_chance():
+    images = ["s1_cal.asdf", "s2_cal.asdf", "s3_cal.asdf"]
+    calibration = {**CALIBRATION, "s3_cal.asdf": 1.0}
+    good = [row(sci=s) for s in images]
+    chance = row(sci=images[0], templ="t2_cal.asdf", flux=700.0, star_ratio=float("nan"))
+    wrong = [row(sci=s, templ="t2_cal.asdf", flux=700.0, kernel_sum=0.2) for s in images[1:]]
+    points, _ = fp.combine([*good, chance, *wrong], "F158", calibration)
+    assert [p["flux"] for p in points] == [100.0] * 3
+    assert all(p["templates"] == ["t1"] for p in points)
+
+
+def test_too_few_stars_in_one_image_is_no_matter_once_others_vouch_for_the_template():
+    alone = row(star_ratio=float("nan"))
+    assert fp.combine([alone], "F158", CALIBRATION)[0] == []
+    points, left_out = fp.combine([alone, row(sci="s2_cal.asdf")], "F158", CALIBRATION)
+    assert (len(points), left_out) == (2, [])
+
+
 @pytest.mark.parametrize(
     ("bad", "why"),
     [
         ({"success": False, "flux": float("nan")}, "subtraction failed"),
         ({"dzp_star": -0.8}, "zero point"),
         ({"kernel_sum": 0.4}, "no earlier image matches"),
+        ({"star_ratio": 54.5}, "no earlier image matches"),
         ({"dq_flag": True}, "bad pixels"),
         ({"success": False, "flux": float("nan"), "dq_flag": True}, "bad pixels"),
     ],
@@ -165,7 +192,7 @@ def _touch(path):
 
 def test_the_flux_is_forced_again_where_the_source_is(monkeypatch, tmp_path, phrosty):
     monkeypatch.setattr(fp, "measured_offset", lambda *a: (0.05, -0.04))
-    out = fp.measure_band(10.0, 60.0, "F146", [image(1.0)], [image(0.0)], tmp_path)
+    out = fp.measure_band(10.0, 60.0, "F146", [image(1.0)], [[image(0.0)]], tmp_path)
     assert len(phrosty) == 2
     assert phrosty[1][0] == pytest.approx(10.0 + 0.1 / 3600)
     assert phrosty[1][1] == pytest.approx(60.0 - 0.04 / 3600)
@@ -175,8 +202,26 @@ def test_the_flux_is_forced_again_where_the_source_is(monkeypatch, tmp_path, phr
 @pytest.mark.parametrize("offset", [None, (0.01, 0.0)])
 def test_one_pass_when_there_is_nothing_to_correct(monkeypatch, tmp_path, phrosty, offset):
     monkeypatch.setattr(fp, "measured_offset", lambda *a: offset)
-    fp.measure_band(10.0, 60.0, "F146", [image(1.0)], [image(0.0)], tmp_path)
+    fp.measure_band(10.0, 60.0, "F146", [image(1.0)], [[image(0.0)]], tmp_path)
     assert phrosty == [(10.0, 60.0)]
+
+
+@pytest.mark.parametrize("fails", ["does not match", "cannot be read"])
+def test_the_next_visit_is_used_when_the_earliest_is_no_good(monkeypatch, tmp_path, phrosty, fails):
+    early, later = image(0.0), image(5.0)
+
+    def run(ra, dec, band, science, templates, *a):
+        if fails == "cannot be read" and templates == [early]:
+            raise RuntimeError("phrosty failed")
+        scale = 2.0 if templates == [early] else 1.0
+        names = {"sci_name": fp.file_name(science[0]), "templ_name": fp.file_name(templates[0])}
+        return [row(**names, kernel_sum=scale, star_ratio=scale)]
+
+    monkeypatch.setattr(fp, "run_phrosty", run)
+    monkeypatch.setattr(fp, "measured_offset", lambda *a: None)
+    out = fp.measure_band(10.0, 60.0, "F146", [image(9.0)], [[early], [later]], tmp_path)
+    assert out["photometry"][0]["templates"] == [later["obs_id"]]
+    assert out["templates_from"] == "1858-11-22"
 
 
 def test_one_failed_band_leaves_the_others(monkeypatch, tmp_path):
@@ -189,6 +234,7 @@ def test_one_failed_band_leaves_the_others(monkeypatch, tmp_path):
         return {
             "photometry": [{"mjd": 61350.0, "filter": "f146"}],
             "left_out": [],
+            "templates_from": "2026-09-17",
             "position": {"ra": ra, "dec": dec, "measured": False},
         }
 
@@ -199,7 +245,9 @@ def test_one_failed_band_leaves_the_others(monkeypatch, tmp_path):
     }
     out = fp.run_from_skyportal_inputs(payload, work_dir=tmp_path)
     assert out["status"] == "success"
-    assert out["message"] == "1 Roman flux(es) in F146; no result in F158"
+    assert out["message"] == (
+        "1 Roman flux(es) measured against images from 2026-09-17 (F146); no result in F158"
+    )
     assert out["results"]["failed"] == {"F158": "no stars"}
 
 
@@ -213,6 +261,7 @@ def test_a_measured_position_is_used_for_the_next_filter(monkeypatch, tmp_path):
         return {
             "photometry": [{"mjd": 61350.0, "filter": band.lower()}],
             "left_out": [],
+            "templates_from": "2026-09-17",
             "position": {"ra": ra + 1e-5, "dec": dec, "measured": band == "F129"},
         }
 
@@ -267,4 +316,4 @@ def test_a_failed_download_names_the_image_and_the_error(monkeypatch, tmp_path):
     monkeypatch.setattr(fp, "download", download)
     science = [image(1.0)]
     with pytest.raises(RuntimeError, match=f"{fp.file_name(science[0])}.*404"):
-        fp.measure_band(10.0, 60.0, "F146", science, [image(0.0)], tmp_path)
+        fp.measure_band(10.0, 60.0, "F146", science, [[image(0.0)]], tmp_path)
