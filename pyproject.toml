@@ -29,6 +29,8 @@ dev = [
   # Exercises the ALMA bridge's plot_reduction in tests; the fiesta runtime image
   # already ships it, so it is a test dep here, not a submit-host runtime one.
   "matplotlib>=3.7",
+  # The Roman forced photometry's centroid fit; the phrosty image ships it.
+  "scipy>=1.11",
 ]
 
 [tool.compatibility]

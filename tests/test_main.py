@@ -1165,3 +1165,48 @@ class TestRomanSlitlessEndpoint(_AppTestCase):
         r = self._post(["r0102206124001002001_0001_wfi04_prism"])
         assert r.code == 200, r.body
         assert json.loads(r.body)["status"] == "pending"
+
+
+class TestRomanForcedPhotEndpoint(_AppTestCase):
+    def _post(self, images):
+        from unittest import mock
+
+        import roman_forced_phot_bridge
+
+        inputs = {**_ROMAN_WPY, "analysis_parameters": {"start_date": "2026-11-01"}}
+        body = {"inputs": inputs, "callback_url": "http://cb/x", "callback_method": "POST",
+                "resource_id": "2026wpy"}  # fmt: skip
+        with mock.patch.object(roman_forced_phot_bridge, "find_images", lambda *a, **k: images):
+            return self.fetch(
+                "/analysis/roman_forced_phot_osg",
+                method="POST",
+                body=json.dumps(body),
+                headers={"Authorization": "Bearer secret-test-token"},
+            )
+
+    def test_a_position_without_images_is_refused(self):
+        import roman_forced_phot_bridge
+
+        r = self._post([])
+        assert r.code == 422
+        assert json.loads(r.body)["reason"] == roman_forced_phot_bridge.NO_IMAGES
+
+    def test_a_coverable_request_is_submitted(self):
+        images = [{"obs_id": f"r{m}", "band": "F146", "mjd": m} for m in (61300.0, 61350.0)]
+        r = self._post(images)
+        assert r.code == 200, r.body
+        assert json.loads(r.body)["status"] == "pending"
+
+
+def test_roman_forced_phot_runs_on_cpus(plugin_cfg, last_submit_desc):
+    main.submit_job(
+        plugin_cfg,
+        analysis_name="roman_forced_phot_osg",
+        resource_id="2026wpy",
+        callback_url=None,
+        callback_method="POST",
+        inputs={**_ROMAN_WPY, "analysis_parameters": {"wrapper": "roman_forced_phot"}},
+    )
+    assert "request_gpus" not in last_submit_desc
+    assert last_submit_desc["request_memory"] == "8192MB"
+    assert "roman_forced_phot_bridge.py" in last_submit_desc["transfer_input_files"]

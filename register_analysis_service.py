@@ -78,6 +78,12 @@ def parse_args():
         default="{}",
         help="default_analysis_parameters as JSON (string of dict).",
     )
+    p.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="Seconds SkyPortal waits for a result, queue time included (its default: 3600).",
+    )
     p.add_argument("--daily-limit", type=int, default=10, help="Max default runs per day.")
     p.add_argument("--token", default=None, help="SkyPortal API token (else from config)")
     p.add_argument("--base-url", default=None, help="SkyPortal base URL (else from config)")
@@ -127,6 +133,8 @@ def main():
         "optional_analysis_parameters": args.optional_params_json,
         "group_ids": args.group_ids,
     }
+    if args.timeout:
+        body["timeout"] = args.timeout
 
     headers = {"Authorization": f"token {api_token}"}
 

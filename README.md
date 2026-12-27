@@ -171,6 +171,37 @@ uv run python register_analysis_service.py \
     --group-ids 1
 ```
 
+### Roman WFI forced photometry
+
+Measures the flux left at the source's position after subtracting earlier Roman images,
+with the Supernova PIT's [phrosty](https://github.com/Roman-Supernova-PIT/phrosty). In each
+filter, two exposures of every visit from `start_date` on each have two exposures from the
+newest visits before that date subtracted from them, so `start_date` must come before the
+transient appeared. The longest exposures of a visit are used, then those with the source
+furthest from the detector's edge. The worker reads the L2 images from MAST and cuts
+1024 x 1024 pixels around the source, which runs on ordinary CPU slots. The PSF of each image
+is built from the stars on its whole detector; on stars left out of it, the fluxes came back
+1 to 3% high. Where the transient is bright enough, its position is measured from the
+difference images and the fluxes are taken there.
+
+`results.photometry` holds one point per exposure: `mjd`, `filter`, `flux` and `fluxerr` in
+nJy (`zp` 31.4), the image and templates used, and how far (`zp_offset`, mag) its zero point is
+from the other images' by `zp_stars` matched stars; with 0 stars it was not checked. Exposures
+left out, and why, are listed per filter in `results.bands`. SkyPortal's Roman follow-up API (`ROMANAPI`) starts this service
+and saves the points. A request takes about 10 minutes for four visits in one filter and hours for
+every filter, so register the service with a `--timeout` of a day.
+
+```bash
+uv run python register_analysis_service.py \
+    --name ROMAN_FORCED_PHOT_OSG --display "Roman forced photometry (OSG)" \
+    --listener-url http://<plugin-host>:7100/analysis/roman_forced_phot_osg \
+    --analysis-type meta_analysis \
+    --input-data-types \
+    --optional-params-json "$(cat examples/roman_forced_phot_osg_parameters.json)" \
+    --timeout 86400 \
+    --group-ids 1
+```
+
 ## How it works
 
 - Submits a wrapper job (e.g. `fiesta_wrapper.py` + `fiesta_bridge.py`) to the OSG AP.
