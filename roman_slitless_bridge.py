@@ -7,6 +7,8 @@ the image.
 
 Exposures are combined per element and per visit, not across visits: a
 supernova changes between epochs, so each visit gives its own spectrum.
+A visit whose light the host model could have left is reported as not detected
+and kept out of ``spectra``, which the caller posts.
 
 Only ``insufficient_data_reason`` runs on the plugin host, where roman-slitless
 is not installed; it needs requests and astropy alone.
@@ -28,6 +30,8 @@ DEFAULT_MAX_FRAMES = 24
 DEFAULT_EPOCH_GAP_DAYS = 1.0
 DEFAULT_BIN_NM = 25.0
 MAX_PLOTS = 8
+# Images for the host's profile: Roman's own where they exist, else Legacy Surveys (auto).
+HOST_MODELS = ("auto", "roman", "legacy")
 
 
 def source_position(payload: dict) -> tuple[float | None, float | None]:
@@ -68,12 +72,16 @@ def parse_params(payload: dict) -> dict:
     elements = [e.upper() for e in _list(params.get("elements"))] or list(ELEMENTS)
     if "BOTH" in elements or "ALL" in elements:
         elements = list(ELEMENTS)
-    host = str(params.get("host_model", "legacy")).strip().lower()
+    host = str(params.get("host_model", "auto")).strip().lower()
+    if host in ("", "none", "false", "no"):
+        host = None
+    elif host not in HOST_MODELS:
+        host = "auto"
     trace_shift = params.get("trace_shift")
     return {
         "elements": [e for e in ELEMENTS if e in elements],
         "obs_ids": _list(params.get("obs_ids")),
-        "host": None if host in ("", "none", "false", "no") else "legacy",
+        "host": host,
         "bin_nm": _number(params.get("bin_nm"), DEFAULT_BIN_NM),
         "max_frames": max(1, _number(params.get("max_frames"), DEFAULT_MAX_FRAMES, int)),
         "epoch_gap_days": _number(params.get("epoch_gap_days"), DEFAULT_EPOCH_GAP_DAYS),
@@ -108,17 +116,18 @@ def covering_exposures(
     import requests
     from astropy.io.votable import parse_single_table
 
-    r_deg = 0.3
+    # A detector's corners are 0.09 deg from its centre.
+    r_deg = 0.12
     cosd = max(math.cos(math.radians(dec)), 1e-3)
-    names = ", ".join(f"'{e}'" for e in elements)
+    # Naming filters in the query can run it into the service's time limit.
     query = (
-        "SELECT obs_id, s_region FROM dbo.ObsPointing WHERE obs_collection = 'ROMAN' "
-        f"AND filters IN ({names}) AND calib_level = 2 "
+        "SELECT obs_id, filters, s_region FROM dbo.ObsPointing "
+        "WHERE obs_collection = 'ROMAN' AND calib_level = 2 "
         f"AND s_dec BETWEEN {dec - r_deg} AND {dec + r_deg} "
         f"AND s_ra BETWEEN {ra - r_deg / cosd} AND {ra + r_deg / cosd}"
     )
     response = requests.post(
-        TAP_URL, data={"LANG": "ADQL", "MAXREC": "5000", "QUERY": query}, timeout=timeout
+        TAP_URL, data={"LANG": "ADQL", "MAXREC": "500000", "QUERY": query}, timeout=timeout
     )
     response.raise_for_status()
     # MAST's non-standard units would log a warning on every call.
@@ -126,7 +135,9 @@ def covering_exposures(
         warnings.simplefilter("ignore")
         table = parse_single_table(io.BytesIO(response.content), verify="ignore").to_table()
     return [
-        str(row["obs_id"]) for row in table if _inside(_vertices(str(row["s_region"])), ra, dec)
+        str(row["obs_id"])
+        for row in table
+        if str(row["filters"]) in elements and _inside(_vertices(str(row["s_region"])), ra, dec)
     ]
 
 
@@ -200,6 +211,25 @@ def _median_mag(mags) -> float | None:
     mid = len(finite) // 2
     value = finite[mid] if len(finite) % 2 else (finite[mid - 1] + finite[mid]) / 2
     return round(value, 3)
+
+
+def host_model(choice: str | None) -> str | None:
+    """`choice`, or "legacy" when the image's roman-slitless has no Roman host profiles."""
+    import roman_slitless.host as host
+
+    return choice if choice is None or hasattr(host, "roman_images") else "legacy"
+
+
+def visit_detection(frames: list) -> tuple[float | None, bool]:
+    """The visit's detection and whether it is enough to post; older images do not measure it."""
+    from roman_slitless import pipeline
+
+    if not hasattr(pipeline, "detection"):
+        return None, True
+    value = float(pipeline.detection(frames))
+    if not math.isfinite(value):
+        return None, True
+    return round(value, 1), value >= pipeline.MIN_DETECTION
 
 
 def epoch_spectrum(element: str, frames: list, bin_nm: float, obj_id: str) -> tuple[dict, object]:
@@ -287,7 +317,7 @@ def run_from_skyportal_inputs(payload: dict, resource_id: str = "obj", work_dir:
         dec,
         elements=params["elements"],
         obs_ids=selected,
-        host=params["host"],
+        host=host_model(params["host"]),
         bin_nm=params["bin_nm"],
         workers=min(workers, 8),
         trace_shift=params["trace_shift"],
@@ -299,14 +329,25 @@ def run_from_skyportal_inputs(payload: dict, resource_id: str = "obj", work_dir:
             "message": f"No exposure could be extracted ({len(selected)} tried). {reasons}".strip(),
         }
 
-    spectra, plot_files = [], []
+    visits, undetected = [], []
     for element, frames in group_epochs(result.frames, params["epoch_gap_days"]):
         spectrum, combined = epoch_spectrum(element, frames, params["bin_nm"], resource_id)
-        spectra.append(spectrum)
-        if len(plot_files) >= MAX_PLOTS:
-            continue
+        value, detected = visit_detection(frames)
+        spectrum["summary"]["detection"] = value
+        if not detected:
+            undetected.append(spectrum)
+            for f in frames:
+                result.failed[f.meta.get("obs_id")] = f"extract: target not detected ({value})"
+        visits.append((element, frames, spectrum, combined, detected))
+    spectra = [v[2] for v in visits if v[4]]
+
+    plot_files = []
+    # Plots pair with `spectra` in order; with nothing detected they show what was extracted.
+    for number, (element, frames, spectrum, combined, _) in enumerate(
+        [v for v in visits if v[4] or not spectra][:MAX_PLOTS], start=1
+    ):
         s = spectrum["summary"]
-        path = work / f"roman_{element.lower()}_{len(spectra):02d}.png"
+        path = work / f"roman_{element.lower()}_{number:02d}.png"
         title = f"{resource_id}  Roman {element.lower()}  MJD {s['mjd']:.2f}  ({s['nframes']} exp.)"
         try:
             quicklook(
@@ -323,6 +364,7 @@ def run_from_skyportal_inputs(payload: dict, resource_id: str = "obj", work_dir:
     summary.update(
         obj_id=resource_id,
         spectra=spectra,
+        undetected=undetected,
         skipped_exposures=skipped,
         frames=jsonable([f.meta for f in result.frames]),
     )
@@ -331,8 +373,11 @@ def run_from_skyportal_inputs(payload: dict, resource_id: str = "obj", work_dir:
         f"Extracted {len(result.frames)} of {len(selected)} Roman exposure(s) into "
         f"{len(spectra)} spectrum(a) over {n_el} element(s)"
     )
-    if result.failed:
-        message += f"; {len(result.failed)} failed"
+    if undetected:
+        message += f"; {len(undetected)} visit(s) without a detection"
+    n_failed = len(result.failed) - sum(s["summary"]["nframes"] for s in undetected)
+    if n_failed:
+        message += f"; {n_failed} failed"
     if skipped:
         message += f"; {len(skipped)} older exposure(s) over max_frames skipped"
     return {

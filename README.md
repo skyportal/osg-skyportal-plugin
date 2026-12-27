@@ -157,7 +157,9 @@ erg/s/cm²/Å) without `instrument_id` or `group_ids`, which differ per instance
 per visit and annotations (`roman_prism_J_AB`, `roman_prism_snr_per_bin`, ...) for the
 latest visit in each element come with it. Before submitting, the plugin asks MAST
 whether any exposure covers the position and refuses the request if none does.
-Sources dominated by their host need `trace_shift` (see the roman-slitless README).
+The host's light is modelled from Roman images of the position, or from the Legacy
+Surveys where there are none. A visit whose spectrum could be host residuals goes in
+`undetected` instead of `spectra`, and its exposures in `failed`.
 
 ```bash
 uv run python register_analysis_service.py \
