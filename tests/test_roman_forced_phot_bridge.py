@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import io
 import sys
 import urllib.error
 
 import pytest
+import requests
 
 import roman_forced_phot_bridge as fp
+from roman_slitless_bridge import ra_ranges
 
 SQUARE = [(9.9, 19.9), (10.1, 19.9), (10.1, 20.1), (9.9, 20.1)]
 
@@ -56,6 +59,37 @@ def test_the_newest_visits_are_measured_against_the_earliest():
     assert mjds(science) == [131.0, 131.001, 140.0]
     assert [mjds(c) for c in choices] == [[100.0, 100.01], [110.0], [120.0]]
     assert refused == {}
+
+
+def test_a_field_watched_without_a_break_is_split_into_visits():
+    images = [image(100.0 + k * 0.25) for k in range(20)]
+    science, choices = fp.select_images(images, 0.0, 1e6, max_visits=2)[0]["F146"]
+    assert mjds(science) == [103.75, 104.0, 104.5, 104.75]
+    assert mjds(choices[0]) == [100.0, 100.25]
+
+
+def test_an_image_missing_from_the_bucket_comes_from_mast(monkeypatch, tmp_path):
+    asked = []
+
+    def get(url, **kw):
+        asked.append(url)
+        answer = requests.Response()
+        answer.status_code = 404 if "s3.amazonaws.com" in url else 200
+        answer.raw = io.BytesIO(b"image")
+        return answer
+
+    monkeypatch.setattr(requests, "get", get)
+    monkeypatch.setattr(fp.time, "sleep", lambda s: None)
+    path = fp.download({"obs_id": "r0104207002001002003_0001_wfi02_f184"}, tmp_path)
+    assert path.read_bytes() == b"image"
+    assert "/1042/L2/r0104207002001002003" in asked[0]
+    assert asked[1].endswith("mast:ROMAN/product/r0104207002001002003_0001_wfi02_f184_cal.asdf")
+
+
+def test_the_search_goes_across_right_ascension_zero():
+    assert ra_ranges(100.0, 0.0, 0.5) == [(99.5, 100.5)]
+    assert ra_ranges(0.25, 0.0, 0.5) == [(-0.25, 0.75), (359.75, 360.75)]
+    assert ra_ranges(359.75, 0.0, 0.5) == [(-0.75, 0.25), (359.25, 360.25)]
 
 
 def test_templates_do_not_depend_on_the_dates():

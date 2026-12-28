@@ -106,6 +106,13 @@ def _vertices(s_region: str) -> list[tuple[float, float]]:
     return list(zip(vals[0::2], vals[1::2]))
 
 
+def ra_ranges(ra: float, dec: float, r_deg: float) -> list[tuple[float, float]]:
+    """The right ascensions within r_deg of the position, in two ranges when they cross 0."""
+    half = r_deg / max(math.cos(math.radians(dec)), 1e-3)
+    ranges = [(c - half, c + half) for c in (ra - 360, ra, ra + 360)]
+    return [(low, high) for low, high in ranges if high >= 0 and low <= 360]
+
+
 def covering_exposures(
     ra: float, dec: float, elements=ELEMENTS, timeout: float = 10.0
 ) -> list[str]:
@@ -118,27 +125,29 @@ def covering_exposures(
 
     # A detector's corners are 0.09 deg from its centre.
     r_deg = 0.12
-    cosd = max(math.cos(math.radians(dec)), 1e-3)
-    # Naming filters in the query can run it into the service's time limit.
-    query = (
-        "SELECT obs_id, filters, s_region FROM dbo.ObsPointing "
-        "WHERE obs_collection = 'ROMAN' AND calib_level = 2 "
-        f"AND s_dec BETWEEN {dec - r_deg} AND {dec + r_deg} "
-        f"AND s_ra BETWEEN {ra - r_deg / cosd} AND {ra + r_deg / cosd}"
-    )
-    response = requests.post(
-        TAP_URL, data={"LANG": "ADQL", "MAXREC": "500000", "QUERY": query}, timeout=timeout
-    )
-    response.raise_for_status()
-    # MAST's non-standard units would log a warning on every call.
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        table = parse_single_table(io.BytesIO(response.content), verify="ignore").to_table()
-    return [
-        str(row["obs_id"])
-        for row in table
-        if str(row["filters"]) in elements and _inside(_vertices(str(row["s_region"])), ra, dec)
-    ]
+    found = []
+    for low, high in ra_ranges(ra, dec, r_deg):
+        # Naming filters in the query can run it into the service's time limit.
+        query = (
+            "SELECT obs_id, filters, s_region FROM dbo.ObsPointing "
+            "WHERE obs_collection = 'ROMAN' AND calib_level = 2 "
+            f"AND s_dec BETWEEN {dec - r_deg} AND {dec + r_deg} "
+            f"AND s_ra BETWEEN {low} AND {high}"
+        )
+        response = requests.post(
+            TAP_URL, data={"LANG": "ADQL", "MAXREC": "500000", "QUERY": query}, timeout=timeout
+        )
+        response.raise_for_status()
+        # MAST's non-standard units would log a warning on every call.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            table = parse_single_table(io.BytesIO(response.content), verify="ignore").to_table()
+        found += [
+            str(row["obs_id"])
+            for row in table
+            if str(row["filters"]) in elements and _inside(_vertices(str(row["s_region"])), ra, dec)
+        ]
+    return found
 
 
 def insufficient_data_reason(inputs: dict, timeout: float = 10.0) -> str | None:

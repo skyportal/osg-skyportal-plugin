@@ -17,17 +17,21 @@ import time
 from datetime import date, timedelta
 from pathlib import Path
 
-from roman_slitless_bridge import _list, _number, _vertices, source_position
+from roman_slitless_bridge import _list, _number, _vertices, ra_ranges, source_position
 
 TAP_URL = "https://mast.stsci.edu/vo-tap/api/v0.1/caom/sync"
-L2_URL = "https://stpubdata.s3.amazonaws.com/roman/public/{program}/L2/{obs_id}_cal.asdf"
+# The public bucket is the faster one, but some images are only at MAST.
+L2_URLS = (
+    "https://stpubdata.s3.amazonaws.com/roman/public/{program}/L2/{obs_id}_cal.asdf",
+    "https://mast.stsci.edu/api/v0.1/Download/file?uri=mast:ROMAN/product/{obs_id}_cal.asdf",
+)
 BANDS = ("F062", "F087", "F106", "F129", "F146", "F158", "F184", "F213")
 
 DEFAULT_MAX_VISITS = 6
 MAX_TEMPLATES = 2
 # Some early images are off in position or calibration; the next visit's are then tried.
 MAX_TEMPLATE_VISITS = 3
-VISIT_GAP_DAYS = 0.5
+VISIT_DAYS = 0.5
 # Dithered exposures put the source on different pixels, so one bad pixel does not lose the visit.
 EXPOSURES_PER_VISIT = 2
 # The kernel fit and the PSF stamps need this much image around the source.
@@ -100,38 +104,37 @@ def find_images(ra: float, dec: float, bands, timeout: float = 120.0, tries: int
     """Public L2 images holding the position away from their edges, oldest first."""
     # A detector's corners are 0.09 deg from its centre.
     r = 0.12
-    cosd = max(math.cos(math.radians(dec)), 1e-3)
-    # Naming filters in the query can run it into the service's time limit.
-    table = search(
-        "SELECT obs_id, filters, t_min, t_exptime, s_region FROM dbo.ObsPointing "
-        "WHERE obs_collection = 'ROMAN' AND calib_level = 2 "
-        f"AND s_dec BETWEEN {dec - r} AND {dec + r} "
-        f"AND s_ra BETWEEN {ra - r / cosd} AND {ra + r / cosd}",
-        timeout,
-        tries,
-    )
     rows = []
-    for row in table:
-        edge = edge_distance(_vertices(str(row["s_region"])), ra, dec)
-        if str(row["filters"]) in bands and edge > EDGE_MARGIN_DEG:
-            exptime = float(row["t_exptime"])
-            rows.append(
-                {
-                    "obs_id": str(row["obs_id"]),
-                    "band": str(row["filters"]),
-                    "mjd": float(row["t_min"]) + exptime / 172800,
-                    "exptime": exptime,
-                    "edge": edge,
-                }
-            )
+    for low, high in ra_ranges(ra, dec, r):
+        # Naming filters in the query can run it into the service's time limit.
+        table = search(
+            "SELECT obs_id, filters, t_min, t_exptime, s_region FROM dbo.ObsPointing "
+            "WHERE obs_collection = 'ROMAN' AND calib_level = 2 "
+            f"AND s_dec BETWEEN {dec - r} AND {dec + r} AND s_ra BETWEEN {low} AND {high}",
+            timeout,
+            tries,
+        )
+        for row in table:
+            edge = edge_distance(_vertices(str(row["s_region"])), ra, dec)
+            if str(row["filters"]) in bands and edge > EDGE_MARGIN_DEG:
+                exptime = float(row["t_exptime"])
+                rows.append(
+                    {
+                        "obs_id": str(row["obs_id"]),
+                        "band": str(row["filters"]),
+                        "mjd": float(row["t_min"]) + exptime / 172800,
+                        "exptime": exptime,
+                        "edge": edge,
+                    }
+                )
     return sorted(rows, key=lambda row: row["mjd"])
 
 
 def visits(images: list[dict]) -> list[list[dict]]:
-    """Images in time order, split wherever consecutive ones are over VISIT_GAP_DAYS apart."""
+    """Images in time order, a new visit starting VISIT_DAYS after the first image of the last."""
     out: list[list[dict]] = []
     for image in images:
-        if out and image["mjd"] - out[-1][-1]["mjd"] <= VISIT_GAP_DAYS:
+        if out and image["mjd"] - out[-1][0]["mjd"] <= VISIT_DAYS:
             out[-1].append(image)
         else:
             out.append([image])
@@ -218,13 +221,18 @@ def file_name(image: dict) -> str:
 
 
 def download(image: dict, folder: Path, tries: int = 4) -> Path:
-    import urllib.request
+    import requests
 
-    url = L2_URL.format(program=int(image["obs_id"][1:6]), obs_id=image["obs_id"])
     path = folder / file_name(image)
     for k in range(tries):
+        url = L2_URLS[k % len(L2_URLS)].format(
+            program=int(image["obs_id"][1:6]), obs_id=image["obs_id"]
+        )
         try:
-            urllib.request.urlretrieve(url, path)
+            with requests.get(url, stream=True, timeout=60) as answer, path.open("wb") as f:
+                answer.raise_for_status()
+                for part in answer.iter_content(1 << 20):
+                    f.write(part)
             return path
         except OSError:
             if k == tries - 1:
@@ -266,11 +274,14 @@ def measure_band(ra, dec, band, science, choices, work: Path) -> dict:
         [PROGRAM, str(ra), str(dec)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
     ) as program:
         missing = give(program, "exposure", science, work)
+        no_template = []
         for templates in choices:
-            give(program, "template", templates, work)
+            no_template += give(program, "template", templates, work)
             result = ask(program, "measure")
             if result["points"]:
                 break
+        else:
+            missing += no_template
     ra, dec = result["position"]
     return {
         "photometry": [photometry_point(point, band) for point in result["points"]],

@@ -175,8 +175,8 @@ uv run python register_analysis_service.py \
 
 Measures the flux left at the source's position after subtracting earlier Roman images,
 with [roman-phot](https://github.com/boom-astro/sfft-rs/tree/main/phot). In each filter,
-two exposures of every visit between `start_date` and `end_date` each have two exposures
-of the position's earliest visit subtracted from them, whatever the dates. If that visit
+two exposures of every visit (half a day at most) between `start_date` and `end_date` each
+have two exposures of the position's earliest visit subtracted from them, whatever the dates. If that visit
 does not match the sky, the next two are tried. Fluxes come out too low when the
 transient is already in the images subtracted; `templates_from` gives their date. The
 longest exposures of a visit are used, then those with the source furthest from the
