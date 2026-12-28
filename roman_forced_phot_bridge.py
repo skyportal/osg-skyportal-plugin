@@ -35,6 +35,8 @@ MAX_TEMPLATE_VISITS = 3
 VISIT_DAYS = 0.5
 # Dithered exposures put the source on different pixels, so one bad pixel does not lose the visit.
 EXPOSURES_PER_VISIT = 2
+# More of a visit's images, tried when the first ones give no flux.
+SPARES = 4
 # The kernel fit and the PSF stamps need this much image around the source.
 EDGE_MARGIN_DEG = 15 / 3600
 NO_IMAGES = "No public Roman image covers this position in the requested dates"
@@ -146,20 +148,23 @@ def visits(images: list[dict]) -> list[list[dict]]:
     return out
 
 
-def best(visit: list[dict], n: int) -> list[dict]:
-    """The n longest exposures of a visit, those with the source furthest from an edge first.
+def best(visit: list[dict], n: int) -> tuple[list[dict], list[dict]]:
+    """The n longest exposures of a visit, those with the source furthest from an edge first,
+    and the spares: the next ones that hold the source elsewhere on the detectors.
 
     Exposures that hold the source at a new place on the detectors go before repeats of one.
     """
     left = sorted(visit, key=lambda i: (-round(i["exptime"]), -i["edge"]))
     chosen, places = [], set()
-    while left and len(chosen) < n:
+    while left and len(chosen) < n + SPARES:
         new = [i for i in left if place(i) not in places]
+        if not new and len(chosen) >= n:
+            break
         image = (new or left)[0]
         left.remove(image)
         places.add(place(image))
         chosen.append(image)
-    return sorted(chosen, key=lambda i: i["mjd"])
+    return sorted(chosen[:n], key=lambda i: i["mjd"]), chosen[n:]
 
 
 def place(image: dict) -> tuple:
@@ -170,10 +175,11 @@ def place(image: dict) -> tuple:
 def select_images(
     images: list[dict], start: float, end: float, max_visits: int
 ) -> tuple[dict, dict]:
-    """({band: (science, templates to try in turn)}, {band: why it has none}).
+    """({band: (science visits, template visits to try in turn)}, {band: why it has none}).
 
-    Science images come from the newest max_visits visits in [start, end]. Templates come from the
-    band's earliest visits, whatever the dates, as those are the likeliest to predate the source.
+    Each visit is its best images and their spares. Science images come from the newest max_visits
+    visits in [start, end]. Templates come from the band's earliest visits, whatever the dates, as
+    those are the likeliest to predate the source.
     """
     chosen, refused = {}, {}
     for band in sorted({image["band"] for image in images}):
@@ -188,7 +194,7 @@ def select_images(
             continue
         earlier = [visit for visit in every if visit[-1]["mjd"] < science[0][0]["mjd"]]
         chosen[band] = (
-            [i for visit in science for i in best(visit, EXPOSURES_PER_VISIT)],
+            [best(visit, EXPOSURES_PER_VISIT) for visit in science],
             [best(visit, MAX_TEMPLATES) for visit in earlier[:MAX_TEMPLATE_VISITS]],
         )
     return chosen, refused
@@ -275,20 +281,32 @@ def give(program: subprocess.Popen, kind: str, images: list[dict], work: Path) -
 
 
 def measure_band(ra, dec, band, science, choices, work: Path) -> dict:
-    """Photometry of one band against the first of the template choices that gives any."""
+    """Photometry of one band against the first of the template choices that gives any.
+
+    Visits without a flux are then measured again with their spare images.
+    """
     work.mkdir(parents=True, exist_ok=True)
     with subprocess.Popen(
         [PROGRAM, str(ra), str(dec)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
     ) as program:
-        missing = give(program, "exposure", science, work)
+        missing = give(program, "exposure", [i for first, _ in science for i in first], work)
         no_template = []
-        for templates in choices:
+        for templates in [first for first, _ in choices] + [s for _, s in choices if s]:
             no_template += give(program, "template", templates, work)
             result = ask(program, "measure")
             if result["points"]:
                 break
         else:
             missing += no_template
+            templates = [i for part in choices[0] for i in part]
+        measured = {label(point["image"]) for point in result["points"]}
+        lost = [visit for visit in science if measured.isdisjoint(i["obs_id"] for i in visit[0])]
+        if spares := [i for _, more in lost for i in more]:
+            missing += give(program, "exposure", spares, work)
+            give(program, "template", templates, work)
+            again = ask(program, "measure")
+            if len(again["points"]) > len(result["points"]):
+                result = again
     ra, dec = result["position"]
     return {
         "photometry": [photometry_point(point, band) for point in result["points"]],
