@@ -174,7 +174,7 @@ uv run python register_analysis_service.py \
 ### Roman WFI forced photometry
 
 Measures the flux left at the source's position after subtracting earlier Roman images,
-with [roman-phot](https://github.com/boom-astro/sfft-rs/tree/main/roman). In each filter,
+with [roman-phot](https://github.com/boom-astro/sfft-rs/tree/main/phot). In each filter,
 two exposures of every visit between `start_date` and `end_date` each have two exposures
 of the position's earliest visit subtracted from them, whatever the dates. If that visit
 does not match the sky, the next two are tried. Fluxes come out too low when the

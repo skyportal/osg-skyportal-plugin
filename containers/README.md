@@ -170,6 +170,6 @@ multiprocessing, so `request_cpus: 1`; the stock `request_memory: 2048` and
 ## roman-phot image (`roman-phot.def`)
 
 The Roman forced photometry runs `roman-phot`, a program from
-[boom-astro/sfft-rs](https://github.com/boom-astro/sfft-rs/tree/main/roman) that needs no
+[boom-astro/sfft-rs](https://github.com/boom-astro/sfft-rs/tree/main/phot) that needs no
 data files; the image adds astropy and requests for the bridge. Build + stage exactly like
 the fiesta image, with `--build-arg ref=<commit>` to pin the version.

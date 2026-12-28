@@ -1,4 +1,4 @@
-# roman-phot (Roman difference imaging and forced photometry, the roman/ crate of
+# roman-phot (Roman difference imaging and forced photometry, the phot/ crate of
 # boom-astro/sfft-rs) with what roman_forced_phot_bridge.py imports.
 #
 #   apptainer build --fakeroot --mksquashfs-args "-processors 1" roman-phot.sif roman-phot.def
@@ -14,7 +14,7 @@ Stage: build
     git clone https://github.com/boom-astro/sfft-rs /src
     cd /src
     git checkout {{ ref }}
-    cargo build --release --locked -p roman-phot
+    cargo build --release --locked -p forced-phot
 
 Bootstrap: docker
 From: python:3.12-slim
