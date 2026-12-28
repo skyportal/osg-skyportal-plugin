@@ -355,8 +355,8 @@ WRAPPER_DEFAULT_IMAGE = {
     # roman-slitless (Roman WFI prism/grism extraction, CRDS tables baked in): CVMFS
     # mirror of ghcr.io/skyportal/roman-slitless:latest; docker:// is the fallback.
     "roman_slitless": "/cvmfs/singularity.opensciencegrid.org/skyportal/roman-slitless:latest",
-    # roman-phot (Roman difference imaging and forced photometry), from containers/roman-phot.def.
-    "roman_forced_phot": "osdf:///ospool/ap41/data/michael.coughlin/roman-phot-20261228.sif",
+    # roman-phot (Roman difference imaging and forced photometry), published by boom-astro/sfft-rs.
+    "roman_forced_phot": "docker://ghcr.io/boom-astro/sfft-rs:sha-84c5514",
 }
 
 # The GW searches pull whole .gwf frame files (O4 hoft frames are ~1.5 GB each,

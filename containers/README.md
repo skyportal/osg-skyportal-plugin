@@ -167,9 +167,9 @@ free-redshift scan over z=0–0.15 is ~4.5 min on one core, the fixed-z refits a
 multiprocessing, so `request_cpus: 1`; the stock `request_memory: 2048` and
 `max_runtime_seconds: 3600` are both comfortable.
 
-## roman-phot image (`roman-phot.def`)
+## roman-phot image (built in the sfft-rs repo)
 
 The Roman forced photometry runs `roman-phot`, a program from
-[boom-astro/sfft-rs](https://github.com/boom-astro/sfft-rs/tree/main/phot) that needs no
-data files; the image adds astropy and requests for the bridge. Build + stage exactly like
-the fiesta image, with `--build-arg ref=<commit>` to pin the version.
+[boom-astro/sfft-rs](https://github.com/boom-astro/sfft-rs/tree/main/phot). That repo publishes
+`ghcr.io/boom-astro/sfft-rs` on every merge, with astropy and requests for the bridge, and tags
+it `sha-<commit>`. To use a newer version, change the tag in `WRAPPER_DEFAULT_IMAGE`.
