@@ -1,0 +1,27 @@
+{
+  "wrapper": ["roman_forced_phot"],
+  "start_date": {
+    "type": "string",
+    "title": "First date to measure (UT)",
+    "description": "The dates choose which images are measured. The earliest usable images of the position are subtracted from them, whatever the dates."
+  },
+  "end_date": {
+    "type": "string",
+    "title": "Last date to measure (UT)",
+    "description": "Leave blank for every image since the first date."
+  },
+  "filters": {
+    "type": "string",
+    "title": "Filters",
+    "description": "Comma-separated, e.g. F129,F158. Leave blank for every imaging filter."
+  },
+  "max_visits": {
+    "type": "number",
+    "title": "Most visits per filter",
+    "description": "The newest visits are kept.",
+    "default": 6
+  },
+  "request_cpus": {"type": "number", "default": 1},
+  "request_memory": {"type": "number", "default": 2048},
+  "max_runtime_seconds": {"type": "number", "default": 14400}
+}

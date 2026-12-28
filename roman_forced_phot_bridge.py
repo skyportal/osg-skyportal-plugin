@@ -1,0 +1,359 @@
+"""Roman WFI forced photometry of a source: difference imaging with roman-phot.
+
+For each band, two exposures of each visit inside the requested dates are differenced
+against the earliest images of the position, and the PSF flux is measured at the source's
+position. L2 positions and catalogued positions can disagree, so a source bright enough
+to centre on is measured where it is.
+
+Only the image selection runs on the plugin host, which has no roman-phot.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import subprocess
+import time
+from datetime import date, timedelta
+from pathlib import Path
+
+from roman_slitless_bridge import _list, _number, _vertices, ra_ranges, source_position
+
+TAP_URL = "https://mast.stsci.edu/vo-tap/api/v0.1/caom/sync"
+# The public bucket is the faster one, but some images are only at MAST.
+L2_URLS = (
+    "https://stpubdata.s3.amazonaws.com/roman/public/{program}/L2/{obs_id}_cal.asdf",
+    "https://mast.stsci.edu/api/v0.1/Download/file?uri=mast:ROMAN/product/{obs_id}_cal.asdf",
+)
+BANDS = ("F062", "F087", "F106", "F129", "F146", "F158", "F184", "F213")
+
+DEFAULT_MAX_VISITS = 6
+MAX_TEMPLATES = 2
+# Some early images are off in position or calibration; the next visit's are then tried.
+MAX_TEMPLATE_VISITS = 3
+VISIT_DAYS = 0.5
+# Dithered exposures put the source on different pixels, so one bad pixel does not lose the visit.
+EXPOSURES_PER_VISIT = 2
+# The kernel fit and the PSF stamps need this much image around the source.
+EDGE_MARGIN_DEG = 15 / 3600
+NO_IMAGES = "No public Roman image covers this position in the requested dates"
+
+
+def parse_params(payload: dict) -> dict:
+    from astropy.time import Time
+
+    params = payload.get("analysis_parameters") or {}
+
+    def mjd(name, default):
+        value = params.get(name)
+        return default if value in (None, "") else float(Time(str(value).replace(" ", "T")).mjd)
+
+    asked = [b.upper() for b in _list(params.get("filters"))]
+    return {
+        "start": mjd("start_date", 0.0),
+        # a date alone means through the end of that day
+        "end": mjd("end_date", 1e6) + (len(str(params.get("end_date") or "")) == 10),
+        "bands": [b for b in BANDS if not asked or b in asked],
+        "max_visits": max(1, _number(params.get("max_visits"), DEFAULT_MAX_VISITS, int)),
+    }
+
+
+def edge_distance(vertices, ra: float, dec: float) -> float:
+    """Distance (deg) from the position to the footprint's nearest edge; negative outside it."""
+    c = math.cos(math.radians(dec))
+    xy = [(((v_ra - ra + 180) % 360 - 180) * c, v_dec - dec) for v_ra, v_dec in vertices]
+    inside, nearest = False, math.inf
+    for i, (xi, yi) in enumerate(xy):
+        xj, yj = xy[i - 1]
+        dx, dy = xj - xi, yj - yi
+        length2 = dx * dx + dy * dy
+        if length2 == 0:
+            continue
+        t = min(1.0, max(0.0, -(xi * dx + yi * dy) / length2))
+        nearest = min(nearest, math.hypot(xi + t * dx, yi + t * dy))
+        if (yi > 0) != (yj > 0) and xi - yi * dx / dy > 0:
+            inside = not inside
+    return nearest if inside else -nearest
+
+
+def search(query: str, timeout: float, tries: int):
+    """MAST's answer to an ADQL query as a table, asked again after a dropped answer or a 5xx."""
+    import io
+    import warnings
+
+    import requests
+    from astropy.io.votable import parse_single_table
+
+    data = {"LANG": "ADQL", "MAXREC": "500000", "QUERY": query}
+    for k in range(tries):
+        try:
+            answer = requests.post(TAP_URL, data=data, timeout=timeout)
+            answer.raise_for_status()
+            break
+        except requests.RequestException as e:
+            status = getattr(e.response, "status_code", None)
+            if k == tries - 1 or (status is not None and status < 500):
+                raise
+            time.sleep(10 * 2**k)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return parse_single_table(io.BytesIO(answer.content), verify="ignore").to_table()
+
+
+def find_images(ra: float, dec: float, bands, timeout: float = 120.0, tries: int = 5) -> list[dict]:
+    """Public L2 images holding the position away from their edges, oldest first."""
+    # A detector's corners are 0.09 deg from its centre.
+    r = 0.12
+    rows = []
+    for low, high in ra_ranges(ra, dec, r):
+        # Naming filters in the query can run it into the service's time limit.
+        table = search(
+            "SELECT obs_id, filters, t_min, t_exptime, s_region FROM dbo.ObsPointing "
+            "WHERE obs_collection = 'ROMAN' AND calib_level = 2 "
+            f"AND s_dec BETWEEN {dec - r} AND {dec + r} AND s_ra BETWEEN {low} AND {high}",
+            timeout,
+            tries,
+        )
+        for row in table:
+            edge = edge_distance(_vertices(str(row["s_region"])), ra, dec)
+            if str(row["filters"]) in bands and edge > EDGE_MARGIN_DEG:
+                exptime = float(row["t_exptime"])
+                rows.append(
+                    {
+                        "obs_id": str(row["obs_id"]),
+                        "band": str(row["filters"]),
+                        "mjd": float(row["t_min"]) + exptime / 172800,
+                        "exptime": exptime,
+                        "edge": edge,
+                    }
+                )
+    return sorted(rows, key=lambda row: row["mjd"])
+
+
+def visits(images: list[dict]) -> list[list[dict]]:
+    """Images in time order, a new visit starting VISIT_DAYS after the first image of the last."""
+    out: list[list[dict]] = []
+    for image in images:
+        if out and image["mjd"] - out[-1][0]["mjd"] <= VISIT_DAYS:
+            out[-1].append(image)
+        else:
+            out.append([image])
+    return out
+
+
+def best(visit: list[dict], n: int) -> list[dict]:
+    """The n longest exposures of a visit, those with the source furthest from an edge first.
+
+    Exposures that hold the source at a new place on the detectors go before repeats of one.
+    """
+    left = sorted(visit, key=lambda i: (-round(i["exptime"]), -i["edge"]))
+    chosen, places = [], set()
+    while left and len(chosen) < n:
+        new = [i for i in left if place(i) not in places]
+        image = (new or left)[0]
+        left.remove(image)
+        places.add(place(image))
+        chosen.append(image)
+    return sorted(chosen, key=lambda i: i["mjd"])
+
+
+def place(image: dict) -> tuple:
+    """The detector and the distance from its edge, to half an arcsecond."""
+    return image["obs_id"].split("_")[-2], round(image["edge"] * 7200)
+
+
+def select_images(
+    images: list[dict], start: float, end: float, max_visits: int
+) -> tuple[dict, dict]:
+    """({band: (science, templates to try in turn)}, {band: why it has none}).
+
+    Science images come from the newest max_visits visits in [start, end]. Templates come from the
+    band's earliest visits, whatever the dates, as those are the likeliest to predate the source.
+    """
+    chosen, refused = {}, {}
+    for band in sorted({image["band"] for image in images}):
+        mine = [image for image in images if image["band"] == band]
+        asked = [i for i in mine if start <= i["mjd"] <= end]
+        if not asked:
+            continue
+        every = visits(mine)
+        science = visits([i for i in asked if i["mjd"] > every[0][-1]["mjd"]])[-max_visits:]
+        if not science:
+            refused[band] = "no image from before the requested ones to subtract"
+            continue
+        earlier = [visit for visit in every if visit[-1]["mjd"] < science[0][0]["mjd"]]
+        chosen[band] = (
+            [i for visit in science for i in best(visit, EXPOSURES_PER_VISIT)],
+            [best(visit, MAX_TEMPLATES) for visit in earlier[:MAX_TEMPLATE_VISITS]],
+        )
+    return chosen, refused
+
+
+def insufficient_data_reason(payload: dict, timeout: float = 10.0) -> str | None:
+    """Why the request cannot give photometry, or None."""
+    ra, dec = source_position(payload)
+    if ra is None:
+        return "No source position in the request"
+    params = parse_params(payload)
+    if not params["bands"]:
+        return f"filters must be among {', '.join(BANDS)}"
+    if params["start"] >= params["end"]:
+        return "start_date must come before end_date"
+    try:
+        images = find_images(ra, dec, params["bands"], timeout=timeout, tries=1)
+    except Exception:  # noqa: BLE001 — a slow or failing MAST leaves the check to the job
+        return None
+    chosen, refused = select_images(images, params["start"], params["end"], params["max_visits"])
+    if chosen:
+        return None
+    return "; ".join(f"{band}: {why}" for band, why in refused.items()) or NO_IMAGES
+
+
+# --- On the worker, inside the roman-phot image ------------------------------------------------
+
+PROGRAM = "roman-phot"
+# roman-phot reports nJy, whose AB zero point this is.
+NJY_ZP = 31.4
+
+
+def file_name(image: dict) -> str:
+    return f"{image['obs_id']}_cal.asdf"
+
+
+def download(image: dict, folder: Path, tries: int = 4) -> Path:
+    import requests
+
+    path = folder / file_name(image)
+    for k in range(tries):
+        url = L2_URLS[k % len(L2_URLS)].format(
+            program=int(image["obs_id"][1:6]), obs_id=image["obs_id"]
+        )
+        try:
+            with requests.get(url, stream=True, timeout=60) as answer, path.open("wb") as f:
+                answer.raise_for_status()
+                for part in answer.iter_content(1 << 20):
+                    f.write(part)
+            return path
+        except OSError:
+            if k == tries - 1:
+                raise
+            time.sleep(5 * (k + 1))
+
+
+def ask(program: subprocess.Popen, command: str) -> dict:
+    """roman-phot's answer to a command."""
+    try:
+        program.stdin.write(command + "\n")
+        program.stdin.flush()
+        answer = program.stdout.readline()
+    except BrokenPipeError:
+        answer = ""
+    if not answer:
+        raise RuntimeError(f"roman-phot stopped with exit code {program.wait()}")
+    return json.loads(answer)
+
+
+def give(program: subprocess.Popen, kind: str, images: list[dict], work: Path) -> list[str]:
+    """Hand images to roman-phot one by one; returns those that could not be downloaded, and why."""
+    missing = []
+    for image in images:
+        try:
+            path = download(image, work)
+        except OSError as e:
+            missing.append(f"{image['obs_id']}: the download failed ({e})")
+            continue
+        ask(program, f"{kind} {path}")
+        path.unlink()
+    return missing
+
+
+def measure_band(ra, dec, band, science, choices, work: Path) -> dict:
+    """Photometry of one band against the first of the template choices that gives any."""
+    work.mkdir(parents=True, exist_ok=True)
+    with subprocess.Popen(
+        [PROGRAM, str(ra), str(dec)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+    ) as program:
+        missing = give(program, "exposure", science, work)
+        no_template = []
+        for templates in choices:
+            no_template += give(program, "template", templates, work)
+            result = ask(program, "measure")
+            if result["points"]:
+                break
+        else:
+            missing += no_template
+    ra, dec = result["position"]
+    return {
+        "photometry": [photometry_point(point, band) for point in result["points"]],
+        "left_out": missing + [f"{label(o['image'])}: {o['why']}" for o in result["left_out"]],
+        "templates_from": iso_date(templates[0]["mjd"]),
+        "position": {"ra": ra, "dec": dec, "measured": result["offset"] is not None},
+        "offset_arcsec": result["offset"] and round(result["offset"], 3),
+    }
+
+
+def label(name: str) -> str:
+    return name.removesuffix("_cal.asdf")
+
+
+def photometry_point(point: dict, band: str) -> dict:
+    offset = point["zero_point"]
+    return {
+        "mjd": point["mjd"],
+        "filter": band.lower(),
+        "flux": point["flux"],
+        "fluxerr": point["error"],
+        "zp": NJY_ZP,
+        "obs_id": label(point["image"]),
+        # Without enough shared stars the zero point is the image's own, unchecked.
+        "zp_stars": point["stars"],
+        "zp_offset": None if offset is None else round(offset, 3),
+        "templates": [label(name) for name in point["templates"]],
+    }
+
+
+def iso_date(mjd: float) -> str:
+    return (date(1858, 11, 17) + timedelta(days=int(mjd))).isoformat()
+
+
+def run_from_skyportal_inputs(payload: dict, resource_id: str = "obj", work_dir=".") -> dict:
+    ra, dec = source_position(payload)
+    if ra is None:
+        return {"status": "failure", "message": "No source position in the request"}
+    params = parse_params(payload)
+    images = find_images(ra, dec, params["bands"])
+    chosen, refused = select_images(images, params["start"], params["end"], params["max_visits"])
+    if not chosen:
+        why = "; ".join(f"{band}: {reason}" for band, reason in refused.items()) or NO_IMAGES
+        return {"status": "failure", "message": why}
+
+    photometry, bands, failed = [], {}, dict(refused)
+    root = Path(work_dir).resolve()
+    for band, (science, choices) in chosen.items():
+        try:
+            result = measure_band(ra, dec, band, science, choices, root / band)
+        except Exception as e:  # noqa: BLE001 — one band's failure leaves the others
+            failed[band] = str(e)
+            continue
+        photometry += result.pop("photometry")
+        bands[band] = result
+        if result["position"]["measured"]:
+            ra, dec = result["position"]["ra"], result["position"]["dec"]
+    if not photometry:
+        notes = [f"{band}: {why}" for band, why in failed.items()]
+        notes += [note for result in bands.values() for note in result["left_out"]]
+        return {"status": "failure", "message": "No usable measurement. " + "; ".join(notes)}
+    skipped = sum(len(result["left_out"]) for result in bands.values())
+    measured = {point["filter"].upper() for point in photometry}
+    against = [f"{bands[band]['templates_from']} ({band})" for band in sorted(measured)]
+    message = f"{len(photometry)} Roman flux(es) measured against images from {', '.join(against)}"
+    if skipped:
+        message += f"; {skipped} exposure(s) left out"
+    without = sorted({*bands, *failed} - measured)
+    if without:
+        message += f"; no result in {', '.join(without)}"
+    return {
+        "status": "success",
+        "message": message,
+        "results": {"photometry": photometry, "bands": bands, "failed": failed},
+    }

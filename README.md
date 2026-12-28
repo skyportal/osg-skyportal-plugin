@@ -171,6 +171,40 @@ uv run python register_analysis_service.py \
     --group-ids 1
 ```
 
+### Roman WFI forced photometry
+
+Measures the flux left at the source's position after subtracting earlier Roman images,
+with [roman-phot](https://github.com/boom-astro/sfft-rs/tree/main/phot). In each filter,
+two exposures of every visit (half a day at most) between `start_date` and `end_date` each
+have two exposures of the position's earliest visit subtracted from them, whatever the dates. If that visit
+does not match the sky, the next two are tried. Fluxes come out too low when the
+transient is already in the images subtracted; `templates_from` gives their date. The
+longest exposures of a visit are used, then those with the source furthest from the
+detector's edge. The worker reads the L2 images from MAST one at a time and needs one
+ordinary CPU slot. Where the transient is bright enough, its position is measured from
+the difference images and the fluxes are taken there.
+
+`results.photometry` holds one point per exposure: `mjd`, `filter`, `flux` and `fluxerr` in
+nJy (`zp` 31.4), the image and templates used, and how far (`zp_offset`, mag) its zero point is
+from the other images' by `zp_stars` shared stars; with 0 stars it was not checked. Exposures
+left out, and why, are listed per filter in `results.bands`. SkyPortal's Roman follow-up API (`ROMANAPI`) starts this service
+and saves the points. A request runs for about 3 minutes in one filter and 10 in every filter, but
+it can wait hours for a slot, so register the service with a `--timeout` of a day.
+
+The image is built from [`containers/roman-phot.def`](containers/roman-phot.def) as described in
+[`containers/README.md`](containers/README.md).
+
+```bash
+uv run python register_analysis_service.py \
+    --name ROMAN_FORCED_PHOT_OSG --display "Roman forced photometry (OSG)" \
+    --listener-url http://<plugin-host>:7100/analysis/roman_forced_phot_osg \
+    --analysis-type meta_analysis \
+    --input-data-types \
+    --optional-params-json "$(cat examples/roman_forced_phot_osg_parameters.json)" \
+    --timeout 86400 \
+    --group-ids 1
+```
+
 ## How it works
 
 - Submits a wrapper job (e.g. `fiesta_wrapper.py` + `fiesta_bridge.py`) to the OSG AP.
