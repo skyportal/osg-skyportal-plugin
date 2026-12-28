@@ -27,4 +27,4 @@ Stage: final
     set -e
     pip install --no-cache-dir astropy requests
     roman-phot 0 0 </dev/null
-    python3 -c "import requests; from astropy.io.votable import parse_single_table"
+    python3 -c "import requests; from astropy.time import Time"

@@ -1210,3 +1210,25 @@ def test_roman_forced_phot_runs_on_cpus(plugin_cfg, last_submit_desc):
     assert "request_gpus" not in last_submit_desc
     assert last_submit_desc["request_memory"] == "2048MB"
     assert "roman_forced_phot_bridge.py" in last_submit_desc["transfer_input_files"]
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_roman_forced_phot_needs_v3_cpus_whatever_the_config(plugin_cfg, last_submit_desc, batch):
+    plugin_cfg["defaults"]["cpu_requirements"] = ""
+
+    def requirements(wrapper):
+        item = {
+            "analysis_name": "x",
+            "resource_id": "2026wpy",
+            "callback_url": None,
+            "callback_method": "POST",
+            "inputs": {**_ROMAN_WPY, "analysis_parameters": {"wrapper": wrapper}},
+        }
+        if batch:
+            main.submit_jobs_batch(plugin_cfg, [item])
+        else:
+            main.submit_job(plugin_cfg, **item)
+        return last_submit_desc["requirements"]
+
+    assert '(Microarch >= "x86_64-v3")' in requirements("roman_forced_phot")
+    assert "Microarch" not in requirements("roman_slitless")

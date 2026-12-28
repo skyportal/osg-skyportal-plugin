@@ -356,7 +356,7 @@ WRAPPER_DEFAULT_IMAGE = {
     # mirror of ghcr.io/skyportal/roman-slitless:latest; docker:// is the fallback.
     "roman_slitless": "/cvmfs/singularity.opensciencegrid.org/skyportal/roman-slitless:latest",
     # roman-phot (Roman difference imaging and forced photometry), from containers/roman-phot.def.
-    "roman_forced_phot": "osdf:///ospool/ap41/data/michael.coughlin/roman-phot-20261227.sif",
+    "roman_forced_phot": "osdf:///ospool/ap41/data/michael.coughlin/roman-phot-20261228.sif",
 }
 
 # The GW searches pull whole .gwf frame files (O4 hoft frames are ~1.5 GB each,
@@ -375,11 +375,13 @@ WRAPPER_DEFAULT_RESOURCES = {
     # Up to max_frames full-width cutouts (60-90 MB each) are held in memory at once.
     "roman_slitless": {"request_cpus": 2, "request_memory": 4096},
     # Each image takes 10 MB of memory once read, and 200 MB of disk until then.
+    # The image dies of illegal instructions on old CPUs, even if the config allows them.
     "roman_forced_phot": {
         "request_cpus": 1,
         "request_memory": 2048,
         "request_disk": 4096,
         "max_runtime_seconds": 14400,
+        "cpu_requirements": '(Microarch >= "x86_64-v3")',
     },
 }
 
@@ -785,7 +787,7 @@ def submit_job(
     # run these jobs anyway. Slots not advertising Microarch evaluate UNDEFINED and
     # are skipped — safe by design. Tunable via defaults.cpu_requirements ("" disables).
     cpu_requirements = params.get(
-        "cpu_requirements", defaults.get("cpu_requirements", '(Microarch >= "x86_64-v3")')
+        "cpu_requirements", res.get("cpu_requirements", '(Microarch >= "x86_64-v3")')
     )
     if cpu_requirements:
         submit_desc["requirements"] += f" && {cpu_requirements}"
@@ -1120,7 +1122,8 @@ def _insufficient_data_reason(item: dict) -> str | None:
         if wrapper == "roman_forced_phot":
             import roman_forced_phot_bridge
 
-            return roman_forced_phot_bridge.insufficient_data_reason(inputs, timeout=10)
+            # The search takes about 10 s, and SkyPortal waits 30 s for the answer.
+            return roman_forced_phot_bridge.insufficient_data_reason(inputs, timeout=20)
         if wrapper == "flare":
             import flare_bridge
 
