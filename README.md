@@ -192,8 +192,8 @@ left out, and why, are listed per filter in `results.bands`. SkyPortal's Roman f
 and saves the points. A request runs for about 3 minutes in one filter and 10 in every filter, but
 it can wait hours for a slot, so register the service with a `--timeout` of a day.
 
-The image is built from [`containers/roman-phot.def`](containers/roman-phot.def) as described in
-[`containers/README.md`](containers/README.md).
+The image is published by [boom-astro/sfft-rs](https://github.com/boom-astro/sfft-rs) on every
+merge; [`containers/README.md`](containers/README.md) says how to move to a newer one.
 
 ```bash
 uv run python register_analysis_service.py \
