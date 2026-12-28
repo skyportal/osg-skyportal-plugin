@@ -17,9 +17,10 @@ import time
 from datetime import date, timedelta
 from pathlib import Path
 
-from roman_slitless_bridge import _list, _number, _vertices, ra_ranges, source_position
+from roman_slitless_bridge import _list, _number, _vertices, source_position
 
-TAP_URL = "https://mast.stsci.edu/vo-tap/api/v0.1/caom/sync"
+SEARCH_URL = "https://mast.stsci.edu/search/roman/api/v0.1/search"
+PAGE = 5000
 # The public bucket is the faster one, but some images are only at MAST.
 L2_URLS = (
     "https://stpubdata.s3.amazonaws.com/roman/public/{program}/L2/{obs_id}_cal.asdf",
@@ -76,57 +77,61 @@ def edge_distance(vertices, ra: float, dec: float) -> float:
     return nearest if inside else -nearest
 
 
-def search(query: str, timeout: float, tries: int):
-    """MAST's answer to an ADQL query as a table, asked again after a dropped answer or a 5xx."""
-    import io
-    import warnings
-
+def search(question: dict, timeout: float, tries: int) -> list[dict]:
+    """MAST's rows for a question, asked again after a dropped answer or a 5xx."""
     import requests
-    from astropy.io.votable import parse_single_table
 
-    data = {"LANG": "ADQL", "MAXREC": "500000", "QUERY": query}
     for k in range(tries):
         try:
-            answer = requests.post(TAP_URL, data=data, timeout=timeout)
+            answer = requests.post(SEARCH_URL, json=question, timeout=timeout)
             answer.raise_for_status()
-            break
+            return answer.json()["results"]
         except requests.RequestException as e:
             status = getattr(e.response, "status_code", None)
             if k == tries - 1 or (status is not None and status < 500):
                 raise
             time.sleep(10 * 2**k)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        return parse_single_table(io.BytesIO(answer.content), verify="ignore").to_table()
 
 
 def find_images(ra: float, dec: float, bands, timeout: float = 120.0, tries: int = 5) -> list[dict]:
     """Public L2 images holding the position away from their edges, oldest first."""
-    # A detector's corners are 0.09 deg from its centre.
-    r = 0.12
+    from astropy.time import Time
+
+    question = {
+        "conditions": [{"product_type": "l2"}, {"exposure_type": "WFI_IMAGE"}],
+        "select_cols": [
+            "fileSetName",
+            "optical_element",
+            "exposure_start_time",
+            "exposure_time",
+            "s_region",
+            "access",
+        ],
+        # The radius is to an image's footprint, so a tiny one gives those that hold the position.
+        "target": [f"{ra:.7f} {dec:.7f}"],
+        "radius": 0.1,
+        "radius_units": "arcseconds",
+        "skip_count": True,
+        "limit": PAGE,
+    }
+    found, page = [], None
+    while page is None or len(page) == PAGE:
+        page = search({**question, "offset": len(found)}, timeout, tries)
+        found += page
     rows = []
-    for low, high in ra_ranges(ra, dec, r):
-        # Naming filters in the query can run it into the service's time limit.
-        table = search(
-            "SELECT obs_id, filters, t_min, t_exptime, s_region FROM dbo.ObsPointing "
-            "WHERE obs_collection = 'ROMAN' AND calib_level = 2 "
-            f"AND s_dec BETWEEN {dec - r} AND {dec + r} AND s_ra BETWEEN {low} AND {high}",
-            timeout,
-            tries,
-        )
-        for row in table:
-            edge = edge_distance(_vertices(str(row["s_region"])), ra, dec)
-            if str(row["filters"]) in bands and edge > EDGE_MARGIN_DEG:
-                exptime = float(row["t_exptime"])
-                rows.append(
-                    {
-                        "obs_id": str(row["obs_id"]),
-                        "band": str(row["filters"]),
-                        "mjd": float(row["t_min"]) + exptime / 172800,
-                        "exptime": exptime,
-                        "edge": edge,
-                    }
-                )
+    for row in found:
+        edge = edge_distance(_vertices(row["s_region"]), ra, dec)
+        band, exptime = row["optical_element"], row["exposure_time"]
+        if row["access"] == "PUBLIC" and band in bands and edge > EDGE_MARGIN_DEG:
+            rows.append(
+                {
+                    "obs_id": row["fileSetName"],
+                    "band": band,
+                    "mjd": float(Time(row["exposure_start_time"]).mjd) + exptime / 172800,
+                    "exptime": exptime,
+                    "edge": edge,
+                }
+            )
     return sorted(rows, key=lambda row: row["mjd"])
 
 
@@ -234,9 +239,11 @@ def download(image: dict, folder: Path, tries: int = 4) -> Path:
                 for part in answer.iter_content(1 << 20):
                     f.write(part)
             return path
-        except OSError:
+        except OSError as e:
             if k == tries - 1:
-                raise
+                # MAST redirects to a signed address, which the error's own text can hold.
+                status = getattr(getattr(e, "response", None), "status_code", None)
+                raise OSError(f"status {status}" if status else type(e).__name__) from None
             time.sleep(5 * (k + 1))
 
 

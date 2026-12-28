@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import sys
 import urllib.error
 
@@ -47,6 +48,85 @@ def test_edge_distance_is_signed():
     assert fp.edge_distance(SQUARE, 10.0, 20.2) == pytest.approx(-0.1, abs=1e-6)
 
 
+def archive_row(name, edge=0.1, **kw):
+    """The archive's row for an image of (10, 0) that reaches edge degrees to either side."""
+    west, east = 10 - edge, 10 + edge
+    return {
+        "fileSetName": name,
+        "optical_element": "F146",
+        "exposure_start_time": "2026-11-02T00:00:00.0000000",
+        "exposure_time": 172.8,
+        "s_region": f"POLYGON ICRS  {west} -0.1 {east} -0.1 {east} 0.1 {west} 0.1",
+        "access": "PUBLIC",
+        **kw,
+    }
+
+
+@pytest.fixture
+def archive(monkeypatch):
+    """Answers searches with these rows or error statuses in turn; returns the questions."""
+
+    def install(*answers):
+        asked, left = [], iter(answers)
+
+        def post(url, **kw):
+            asked.append(kw["json"])
+            given = next(left)
+            answer = requests.Response()
+            answer.status_code = given if isinstance(given, int) else 200
+            answer.raw = io.BytesIO(json.dumps({"results": given}).encode())
+            return answer
+
+        monkeypatch.setattr(requests, "post", post)
+        monkeypatch.setattr(fp.time, "sleep", lambda s: None)
+        return asked
+
+    return install
+
+
+def test_the_archive_is_asked_for_images_that_hold_the_position(archive):
+    asked = archive([])
+    assert fp.find_images(10.0, -1e-05, fp.BANDS) == []
+    (question,) = asked
+    assert question["target"] == ["10.0000000 -0.0000100"]
+    assert (question["radius"], question["radius_units"]) == (0.1, "arcseconds")
+    assert question["conditions"] == [{"product_type": "l2"}, {"exposure_type": "WFI_IMAGE"}]
+
+
+def test_images_that_cannot_be_used_are_left_out(archive):
+    archive(
+        [
+            archive_row("late", exposure_start_time="2026-11-03T00:00:00.0000000"),
+            archive_row("early"),
+            archive_row("other band", optical_element="F158"),
+            archive_row("near the edge", edge=0.001),
+            archive_row("not public", access="PROPRIETARY"),
+        ]
+    )
+    found = fp.find_images(10.0, 0.0, ["F146"])
+    assert [i["obs_id"] for i in found] == ["early", "late"]
+    assert found[0]["mjd"] == pytest.approx(61346.001, abs=1e-6)
+    assert (found[0]["band"], found[0]["exptime"]) == ("F146", 172.8)
+    assert found[0]["edge"] == pytest.approx(0.1)
+
+
+def test_a_full_page_is_followed_by_the_next(archive, monkeypatch):
+    monkeypatch.setattr(fp, "PAGE", 2)
+    asked = archive([archive_row("a"), archive_row("b")], [archive_row("c")])
+    assert len(fp.find_images(10.0, 0.0, fp.BANDS)) == 3
+    assert [question["offset"] for question in asked] == [0, 2]
+
+
+def test_a_search_is_repeated_after_the_archives_own_errors_only(archive):
+    asked = archive(503, [archive_row("a")])
+    assert len(fp.find_images(10.0, 0.0, fp.BANDS)) == 1
+    assert len(asked) == 2
+    asked = archive(422, [])
+    with pytest.raises(requests.HTTPError):
+        fp.find_images(10.0, 0.0, fp.BANDS)
+    assert len(asked) == 1
+
+
 def mjds(images):
     return [i["mjd"] for i in images]
 
@@ -84,6 +164,19 @@ def test_an_image_missing_from_the_bucket_comes_from_mast(monkeypatch, tmp_path)
     assert path.read_bytes() == b"image"
     assert "/1042/L2/r0104207002001002003" in asked[0]
     assert asked[1].endswith("mast:ROMAN/product/r0104207002001002003_0001_wfi02_f184_cal.asdf")
+
+
+def test_a_failed_download_does_not_repeat_the_signed_address(monkeypatch, tmp_path):
+    def get(url, **kw):
+        answer = requests.Response()
+        answer.status_code, answer.url = 403, "https://bucket/image?X-Amz-Signature=secret"
+        answer.raw = io.BytesIO()
+        return answer
+
+    monkeypatch.setattr(requests, "get", get)
+    monkeypatch.setattr(fp.time, "sleep", lambda s: None)
+    with pytest.raises(OSError, match="^status 403$"):
+        fp.download({"obs_id": "r0140001061001001001_0001_wfi01_f087"}, tmp_path)
 
 
 def test_the_search_goes_across_right_ascension_zero():
