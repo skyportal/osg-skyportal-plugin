@@ -131,21 +131,25 @@ def mjds(images):
     return [i["mjd"] for i in images]
 
 
+def times(visits):
+    return [(mjds(first), mjds(spares)) for first, spares in visits]
+
+
 def test_the_newest_visits_are_measured_against_the_earliest():
-    times = (100.0, 100.01, 100.02, 110.0, 120.0, 121.0, 130.0, 131.0, 131.001, 131.002, 140.0)
-    images = [image(m) for m in (*times, 200.0)]
+    taken = (100.0, 100.01, 100.02, 110.0, 120.0, 121.0, 130.0, 131.0, 131.001, 131.002, 140.0)
+    images = [image(m) for m in (*taken, 200.0)]
     chosen, refused = fp.select_images(images, 125.0, 150.0, max_visits=2)
     science, choices = chosen["F146"]
-    assert mjds(science) == [131.0, 131.001, 140.0]
-    assert [mjds(c) for c in choices] == [[100.0, 100.01], [110.0], [120.0]]
+    assert times(science) == [([131.0, 131.001], []), ([140.0], [])]
+    assert times(choices) == [([100.0, 100.01], []), ([110.0], []), ([120.0], [])]
     assert refused == {}
 
 
 def test_a_field_watched_without_a_break_is_split_into_visits():
     images = [image(100.0 + k * 0.25) for k in range(20)]
     science, choices = fp.select_images(images, 0.0, 1e6, max_visits=2)[0]["F146"]
-    assert mjds(science) == [103.75, 104.0, 104.5, 104.75]
-    assert mjds(choices[0]) == [100.0, 100.25]
+    assert times(science) == [([103.75, 104.0], []), ([104.5, 104.75], [])]
+    assert times(choices)[0] == ([100.0, 100.25], [])
 
 
 def test_an_image_missing_from_the_bucket_comes_from_mast(monkeypatch, tmp_path):
@@ -189,9 +193,9 @@ def test_templates_do_not_depend_on_the_dates():
     images = [image(m) for m in (100.0, 110.0, 120.0, 130.0, 140.0)]
     for start, end, measured in ((0.0, 1e6, [110.0, 120.0, 130.0, 140.0]), (135.0, 150.0, [140.0])):
         science, choices = fp.select_images(images, start, end, max_visits=9)[0]["F146"]
-        assert mjds(science) == measured
-        assert mjds(choices[0]) == [100.0]
-        assert max(mjds(choices[-1])) < measured[0]
+        assert times(science) == [([m], []) for m in measured]
+        assert times(choices)[0] == ([100.0], [])
+        assert max(mjds(choices[-1][0])) < measured[0]
 
 
 def test_long_exposures_come_first_then_central_ones():
@@ -201,13 +205,14 @@ def test_long_exposures_come_first_then_central_ones():
         image(100.2, exptime=300.0, edge=0.04),
         image(100.3, exptime=300.0, edge=0.03),
     ]
-    assert [i["mjd"] for i in fp.best(visit, 2)] == [100.2, 100.3]
+    first, spares = fp.best(visit, 2)
+    assert (mjds(first), mjds(spares)) == ([100.2, 100.3], [100.1, 100.0])
 
 
 def test_the_second_image_holds_the_source_elsewhere_on_the_detector():
     visit = [image(100.0), image(100.1), image(100.2, edge=0.03)]
-    assert [i["mjd"] for i in fp.best(visit, 2)] == [100.0, 100.2]
-    assert [i["mjd"] for i in fp.best(visit[:2], 2)] == [100.0, 100.1]
+    assert times([fp.best(visit, 2)]) == [([100.0, 100.2], [])]
+    assert times([fp.best(visit[:2], 2)]) == [([100.0, 100.1], [])]
 
 
 def test_a_band_without_an_earlier_image_is_refused_with_the_reason():
@@ -290,12 +295,13 @@ def roman_phot(monkeypatch, tmp_path):
 
 EXPOSURE, EARLY, LATER = image(9.0), image(0.0), image(5.0)
 SCI, T0, T1 = (fp.file_name(i) for i in (EXPOSURE, EARLY, LATER))
+SCIENCE, CHOICES = [([EXPOSURE], [])], [([EARLY], []), ([LATER], [])]
 
 
 def test_the_images_are_handed_over_one_by_one_and_the_answer_is_kept(tmp_path, roman_phot):
     unusable = {"image": "s2_cal.asdf", "why": "bad pixels under the source"}
     roman_phot({T0: answer([point(SCI, [T0])], [unusable], offset=0.05678)})
-    out = fp.measure_band(10.0, 60.0, "F146", [EXPOSURE], [[EARLY], [LATER]], tmp_path / "F146")
+    out = fp.measure_band(10.0, 60.0, "F146", SCIENCE, CHOICES, tmp_path / "F146")
     assert (tmp_path / "commands").read_text().split("\n")[:-1] == [
         f"exposure {SCI}",
         f"template {T0}",
@@ -326,7 +332,7 @@ def test_the_images_are_handed_over_one_by_one_and_the_answer_is_kept(tmp_path, 
 def test_the_next_visit_is_used_when_the_earliest_is_no_good(tmp_path, roman_phot):
     unmatched = {"image": SCI, "why": "no template matches it"}
     roman_phot({T0: answer(left_out=[unmatched]), T1: answer([point(SCI, [T1])])})
-    out = fp.measure_band(10.0, 60.0, "F146", [EXPOSURE], [[EARLY], [LATER]], tmp_path)
+    out = fp.measure_band(10.0, 60.0, "F146", SCIENCE, CHOICES, tmp_path)
     assert [p["templates"] for p in out["photometry"]] == [[LATER["obs_id"]]]
     assert (out["left_out"], out["templates_from"]) == ([], "1858-11-22")
     assert (out["position"]["measured"], out["offset_arcsec"]) == (False, None)
@@ -347,8 +353,8 @@ def test_a_failed_download_leaves_the_other_images(monkeypatch, tmp_path, roman_
 
     monkeypatch.setattr(fp, "download", download)
     roman_phot({"none": answer(), T1: answer([point(SCI, [T1])])})
-    science = [image(8.0), EXPOSURE]
-    out = fp.measure_band(10.0, 60.0, "F146", science, [[EARLY], [LATER]], tmp_path)
+    science = [([image(8.0), EXPOSURE], [])]
+    out = fp.measure_band(10.0, 60.0, "F146", science, CHOICES, tmp_path)
     assert len(out["photometry"]) == 1
     assert len(out["left_out"]) == 1
     assert out["left_out"][0].startswith(image(8.0)["obs_id"]) and "404" in out["left_out"][0]
@@ -357,7 +363,7 @@ def test_a_failed_download_leaves_the_other_images(monkeypatch, tmp_path, roman_
 def test_a_crash_of_the_program_is_an_error(tmp_path, roman_phot):
     roman_phot({T0: None})
     with pytest.raises(RuntimeError, match="exit code 3"):
-        fp.measure_band(10.0, 60.0, "F146", [EXPOSURE], [[EARLY]], tmp_path)
+        fp.measure_band(10.0, 60.0, "F146", SCIENCE, [([EARLY], [])], tmp_path)
 
 
 def test_one_failed_band_leaves_the_others(monkeypatch, tmp_path):
