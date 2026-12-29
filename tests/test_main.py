@@ -1208,7 +1208,7 @@ def test_roman_forced_phot_runs_on_cpus(plugin_cfg, last_submit_desc):
         inputs={**_ROMAN_WPY, "analysis_parameters": {"wrapper": "roman_forced_phot"}},
     )
     assert "request_gpus" not in last_submit_desc
-    assert last_submit_desc["request_memory"] == "2048MB"
+    assert last_submit_desc["request_memory"] == "4096MB"
     assert "roman_forced_phot_bridge.py" in last_submit_desc["transfer_input_files"]
 
 

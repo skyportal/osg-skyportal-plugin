@@ -18,11 +18,10 @@ from roman_slitless_wrapper import bundle_for_skyportal, load_inputs, upload
 
 
 def runtime_env(work: Path) -> None:
-    """A writable home for astropy, and roman-phot kept to the slot's cores."""
+    """A writable home for astropy."""
     home = work / "home"
     home.mkdir(exist_ok=True)
     os.environ["HOME"] = str(home)
-    os.environ["RAYON_NUM_THREADS"] = os.environ.get("OSG_NUM_CPUS", "1")
 
 
 def run(inputs: dict) -> dict:
