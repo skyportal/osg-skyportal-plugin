@@ -12,10 +12,14 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import re
 import subprocess
 import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
-from itertools import zip_longest
+from itertools import islice, zip_longest
 from pathlib import Path
 
 from roman_slitless_bridge import _list, _number, _vertices, source_position
@@ -243,10 +247,51 @@ def insufficient_data_reason(payload: dict, timeout: float = 10.0) -> str | None
 PROGRAM = "roman-phot"
 # roman-phot reports nJy, whose AB zero point this is.
 NJY_ZP = 31.4
+# Images of a filter on the disk at once: the one being read and the next ones.
+AHEAD = 6
+# The arrays that roman-phot reads, and the number of the block that holds each.
+ARRAY = re.compile(
+    rb"^ +(data|dq|err): !core/ndarray-1\.\d\.\d\n(?: +.*\n)*? +source: (\d+)$", re.M
+)
+BLOCK = b"\xd3BLK"
 
 
 def file_name(image: dict) -> str:
     return f"{image['obs_id']}_cal.asdf"
+
+
+def blocks_to_read(start: bytes) -> tuple[int, int]:
+    """Where an image's first block is and how many hold what roman-phot reads, or -1 if unknown."""
+    tree, end, _ = start.partition(b"\n...")
+    arrays = ARRAY.findall(tree)
+    at = start.find(BLOCK, len(tree))
+    if not end or at < 0 or {name for name, _ in arrays} != {b"data", b"dq", b"err"}:
+        return 0, -1
+    return at, 1 + max(int(block) for _, block in arrays)
+
+
+def save(parts, path: Path) -> None:
+    """Write an image up to the last block that roman-phot reads, about half of the file."""
+    at, left = 0, None
+    with path.open("w+b") as f:
+        for part in parts:
+            f.write(part)
+            f.flush()
+            if left is None:
+                at, left = blocks_to_read(part)
+            while left > 0 and len(header := os.pread(f.fileno(), 22, at)) == 22:
+                if header.startswith(BLOCK):
+                    at += 6 + int.from_bytes(header[4:6], "big")
+                    at += int.from_bytes(header[14:22], "big")
+                    left -= 1
+                else:
+                    left = -1
+            if left == 0 and f.tell() >= at:
+                # roman-phot refuses a file that stops inside a block.
+                f.truncate(at)
+                return
+    if left != -1:
+        raise OSError("cut short")
 
 
 def download(image: dict, folder: Path, tries: int = 4) -> Path:
@@ -258,10 +303,9 @@ def download(image: dict, folder: Path, tries: int = 4) -> Path:
             program=int(image["obs_id"][1:6]), obs_id=image["obs_id"]
         )
         try:
-            with requests.get(url, stream=True, timeout=60) as answer, path.open("wb") as f:
+            with requests.get(url, stream=True, timeout=60) as answer:
                 answer.raise_for_status()
-                for part in answer.iter_content(1 << 20):
-                    f.write(part)
+                save(answer.iter_content(1 << 20), path)
             return path
         except OSError as e:
             if k == tries - 1:
@@ -285,16 +329,22 @@ def ask(program: subprocess.Popen, command: str) -> dict:
 
 
 def give(program: subprocess.Popen, kind: str, images: list[dict], work: Path) -> list[str]:
-    """Hand images to roman-phot one by one; returns those that could not be downloaded, and why."""
-    missing = []
-    for image in images:
-        try:
-            path = download(image, work)
-        except OSError as e:
-            missing.append(f"{image['obs_id']}: the download failed ({e})")
-            continue
-        ask(program, f"{kind} {path}")
-        path.unlink()
+    """Hand images to roman-phot one by one, while the next ones are downloaded.
+
+    Returns those that could not be downloaded, and why.
+    """
+    missing, left, coming = [], iter(images), deque()
+    with ThreadPoolExecutor(AHEAD) as pool:
+        for image in images:
+            more = islice(left, AHEAD - len(coming))
+            coming.extend(pool.submit(download, i, work) for i in more)
+            try:
+                path = coming.popleft().result()
+            except OSError as e:
+                missing.append(f"{image['obs_id']}: the download failed ({e})")
+                continue
+            ask(program, f"{kind} {path}")
+            path.unlink()
     return missing
 
 
@@ -362,6 +412,41 @@ def iso_date(mjd: float) -> str:
     return (date(1858, 11, 17) + timedelta(days=int(mjd))).isoformat()
 
 
+def measure_bands(ra, dec, chosen: dict, work: Path, cores: int) -> tuple[dict, dict]:
+    """({band: its photometry}, {band: why it failed}), measuring a band on each core.
+
+    A band where the source is too faint to centre on is measured again where the last band
+    before it found the source.
+    """
+    done, failed = {}, {}
+    # The cores left over when there are fewer bands than cores.
+    os.environ["RAYON_NUM_THREADS"] = str(max(1, cores // len(chosen)))
+
+    def measure(positions: dict) -> None:
+        with ThreadPoolExecutor(cores) as pool:
+            runs = {
+                band: pool.submit(measure_band, *at, band, *chosen[band], work / band)
+                for band, at in positions.items()
+            }
+        for band, run in runs.items():
+            try:
+                done[band] = run.result()
+            except Exception as e:  # noqa: BLE001 — one band's failure leaves the others
+                failed[band] = str(e)
+                done.pop(band, None)
+
+    measure(dict.fromkeys(chosen, (ra, dec)))
+    found, again = None, {}
+    for band, result in done.items():
+        position = result["position"]
+        if position["measured"]:
+            found = position["ra"], position["dec"]
+        elif found:
+            again[band] = found
+    measure(again)
+    return done, failed
+
+
 def run_from_skyportal_inputs(payload: dict, resource_id: str = "obj", work_dir=".") -> dict:
     ra, dec = source_position(payload)
     if ra is None:
@@ -373,18 +458,10 @@ def run_from_skyportal_inputs(payload: dict, resource_id: str = "obj", work_dir=
         why = "; ".join(f"{band}: {reason}" for band, reason in refused.items()) or NO_IMAGES
         return {"status": "failure", "message": why}
 
-    photometry, bands, failed = [], {}, dict(refused)
-    root = Path(work_dir).resolve()
-    for band, (science, choices) in chosen.items():
-        try:
-            result = measure_band(ra, dec, band, science, choices, root / band)
-        except Exception as e:  # noqa: BLE001 — one band's failure leaves the others
-            failed[band] = str(e)
-            continue
-        photometry += result.pop("photometry")
-        bands[band] = result
-        if result["position"]["measured"]:
-            ra, dec = result["position"]["ra"], result["position"]["dec"]
+    cores = int(os.environ.get("OSG_NUM_CPUS", "1"))
+    bands, failed = measure_bands(ra, dec, chosen, Path(work_dir).resolve(), cores)
+    failed = {**refused, **failed}
+    photometry = [point for result in bands.values() for point in result.pop("photometry")]
     if not photometry:
         notes = [f"{band}: {why}" for band, why in failed.items()]
         notes += [note for result in bands.values() for note in result["left_out"]]

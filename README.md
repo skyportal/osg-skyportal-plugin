@@ -181,15 +181,16 @@ and the fluxes against each are averaged. If none of those images gives a flux, 
 tried. A visit whose two exposures give no flux, mostly because of bad pixels, is measured
 again with up to four more. Fluxes come out too low when the transient is already in the images
 subtracted; `templates_from` and `templates_to` give their dates. The longest exposures of a visit are used, then those with the source furthest from the
-detector's edge. The worker reads the L2 images from MAST one at a time and needs one
-ordinary CPU slot. Where the transient is bright enough, its position is measured from
-the difference images and the fluxes are taken there.
+detector's edge. The worker measures four filters at a time and downloads the next images
+meanwhile, only the part of each file that it reads. Where the transient is bright enough, its
+position is measured from the difference images and the fluxes are taken there; filters where it
+is too faint use the position from the last filter before them.
 
 `results.photometry` holds one point per exposure: `mjd`, `filter`, `flux` and `fluxerr` in
 nJy (`zp` 31.4), the image and templates used, and how far (`zp_offset`, mag) its zero point is
 from the other images' by `zp_stars` shared stars; with 0 stars it was not checked. Exposures
 left out, and why, are listed per filter in `results.bands`. SkyPortal's Roman follow-up API (`ROMANAPI`) starts this service
-and saves the points. A request runs for about 3 minutes in one filter and 10 in every filter, but
+and saves the points. A request runs for about 2 minutes in one filter and 7 in every filter, but
 it can wait hours for a slot, so register the service with a `--timeout` of a day.
 
 The image is published by [boom-astro/sfft-rs](https://github.com/boom-astro/sfft-rs) on every

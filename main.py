@@ -374,12 +374,13 @@ WRAPPER_DEFAULT_RESOURCES = {
     "survey_sim": {"request_cpus": 2, "request_memory": 4096, "request_disk": 2048},
     # Up to max_frames full-width cutouts (60-90 MB each) are held in memory at once.
     "roman_slitless": {"request_cpus": 2, "request_memory": 4096},
-    # Each image takes 10 MB of memory once read, and 200 MB of disk until then.
+    # A filter runs on each core. It takes 400 MB of memory, and up to 1.2 GB of disk for
+    # the images that are downloaded ahead.
     # The image dies of illegal instructions on old CPUs, even if the config allows them.
     "roman_forced_phot": {
-        "request_cpus": 1,
-        "request_memory": 2048,
-        "request_disk": 4096,
+        "request_cpus": 4,
+        "request_memory": 4096,
+        "request_disk": 6144,
         "max_runtime_seconds": 14400,
         "cpu_requirements": '(Microarch >= "x86_64-v3")',
     },
