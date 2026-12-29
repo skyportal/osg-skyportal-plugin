@@ -141,7 +141,7 @@ def test_the_newest_visits_are_measured_against_the_earliest():
     chosen, refused = fp.select_images(images, 125.0, 150.0, max_visits=2)
     science, choices = chosen["F146"]
     assert times(science) == [([131.0, 131.001], []), ([140.0], [])]
-    assert times(choices) == [([100.0, 100.01], []), ([110.0], []), ([120.0], [])]
+    assert times(choices) == [([100.0, 100.01, 110.0], []), ([120.0, 121.0, 130.0], [])]
     assert refused == {}
 
 
@@ -149,7 +149,7 @@ def test_a_field_watched_without_a_break_is_split_into_visits():
     images = [image(100.0 + k * 0.25) for k in range(20)]
     science, choices = fp.select_images(images, 0.0, 1e6, max_visits=2)[0]["F146"]
     assert times(science) == [([103.75, 104.0], []), ([104.5, 104.75], [])]
-    assert times(choices)[0] == ([100.0, 100.25], [])
+    assert mjds(choices[0][0]) == [100.0, 100.25, 100.75, 101.5, 102.25, 103.0]
 
 
 def test_an_image_missing_from_the_bucket_comes_from_mast(monkeypatch, tmp_path):
@@ -194,8 +194,19 @@ def test_templates_do_not_depend_on_the_dates():
     for start, end, measured in ((0.0, 1e6, [110.0, 120.0, 130.0, 140.0]), (135.0, 150.0, [140.0])):
         science, choices = fp.select_images(images, start, end, max_visits=9)[0]["F146"]
         assert times(science) == [([m], []) for m in measured]
-        assert times(choices)[0] == ([100.0], [])
+        assert mjds(choices[0][0])[0] == 100.0
         assert max(mjds(choices[-1][0])) < measured[0]
+
+
+def test_templates_are_spread_over_the_visits_of_the_first_days():
+    # three places on the detector in each visit
+    days = (100.0, 102.0, 104.0, 106.0, 111.0, 112.0)
+    seen = [[image(day + k / 100, edge=0.05 - k / 100) for k in range(3)] for day in days]
+    assert times(fp.template_sets(seen)) == [
+        ([100.0, 100.01, 102.0, 102.01, 104.0, 106.0], [104.01, 106.01, 100.02, 102.02]),
+        ([111.0, 111.01, 112.0, 112.01], [111.02, 112.02]),
+    ]
+    assert times(fp.template_sets(seen[:1])) == [([100.0, 100.01], [100.02])]
 
 
 def test_long_exposures_come_first_then_central_ones():
@@ -323,6 +334,7 @@ def test_the_images_are_handed_over_one_by_one_and_the_answer_is_kept(tmp_path, 
         ],
         "left_out": ["s2: bad pixels under the source"],
         "templates_from": "1858-11-17",
+        "templates_to": "1858-11-17",
         "position": {"ra": 10.00001, "dec": 60.0, "measured": True},
         "offset_arcsec": 0.057,
     }
@@ -336,6 +348,13 @@ def test_the_next_visit_is_used_when_the_earliest_is_no_good(tmp_path, roman_pho
     assert [p["templates"] for p in out["photometry"]] == [[LATER["obs_id"]]]
     assert (out["left_out"], out["templates_from"]) == ([], "1858-11-22")
     assert (out["position"]["measured"], out["offset_arcsec"]) == (False, None)
+
+
+def test_the_dates_are_those_of_the_templates_used(tmp_path, roman_phot):
+    roman_phot({T1: answer([point(SCI, [T1])])})
+    choices = [([EARLY, LATER], [])]
+    out = fp.measure_band(10.0, 60.0, "F146", SCIENCE, choices, tmp_path)
+    assert (out["templates_from"], out["templates_to"]) == ("1858-11-22", "1858-11-22")
 
 
 def test_a_zero_point_that_could_not_be_checked_is_marked():
@@ -377,6 +396,7 @@ def test_one_failed_band_leaves_the_others(monkeypatch, tmp_path):
             "photometry": [{"mjd": 61350.0, "filter": "f146"}],
             "left_out": [],
             "templates_from": "2026-09-17",
+            "templates_to": "2026-09-24",
             "position": {"ra": ra, "dec": dec, "measured": False},
         }
 
@@ -388,7 +408,7 @@ def test_one_failed_band_leaves_the_others(monkeypatch, tmp_path):
     out = fp.run_from_skyportal_inputs(payload, work_dir=tmp_path)
     assert out["status"] == "success"
     assert out["message"] == (
-        "1 Roman flux(es) measured against images from 2026-09-17 (F146); no result in F158"
+        "1 Roman flux(es) measured against images from 2026-09-17 to 2026-09-24; no result in F158"
     )
     assert out["results"]["failed"] == {"F158": "no stars"}
 
@@ -404,6 +424,7 @@ def test_a_measured_position_is_used_for_the_next_filter(monkeypatch, tmp_path):
             "photometry": [{"mjd": 61350.0, "filter": band.lower()}],
             "left_out": [],
             "templates_from": "2026-09-17",
+            "templates_to": "2026-09-24",
             "position": {"ra": ra + 1e-5, "dec": dec, "measured": band == "F129"},
         }
 
