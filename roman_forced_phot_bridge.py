@@ -15,6 +15,7 @@ import math
 import subprocess
 import time
 from datetime import date, timedelta
+from itertools import zip_longest
 from pathlib import Path
 
 from roman_slitless_bridge import _list, _number, _vertices, source_position
@@ -29,9 +30,12 @@ L2_URLS = (
 BANDS = ("F062", "F087", "F106", "F129", "F146", "F158", "F184", "F213")
 
 DEFAULT_MAX_VISITS = 6
-MAX_TEMPLATES = 2
-# Some early images are off in position or calibration; the next visit's are then tried.
-MAX_TEMPLATE_VISITS = 3
+# The noise of a template moves all fluxes together, so several visits are averaged.
+MAX_TEMPLATES = 6
+# Later images may already hold the source.
+TEMPLATE_DAYS = 10
+# Some early images are off in position or calibration; later visits are then tried.
+MAX_TEMPLATE_SETS = 3
 VISIT_DAYS = 0.5
 # Dithered exposures put the source on different pixels, so one bad pixel does not lose the visit.
 EXPOSURES_PER_VISIT = 2
@@ -167,6 +171,20 @@ def best(visit: list[dict], n: int) -> tuple[list[dict], list[dict]]:
     return sorted(chosen[:n], key=lambda i: i["mjd"]), chosen[n:]
 
 
+def template_sets(visits: list[list[dict]]) -> list[tuple[list[dict], list[dict]]]:
+    """Sets of templates to try in turn and their spares, from the earliest visits first."""
+    sets = []
+    while visits and len(sets) < MAX_TEMPLATE_SETS:
+        near = [v for v in visits if v[0]["mjd"] - visits[0][0]["mjd"] <= TEMPLATE_DAYS]
+        near = near[:MAX_TEMPLATES]
+        visits = visits[len(near) :]
+        ranked = [first + spares for first, spares in (best(v, EXPOSURES_PER_VISIT) for v in near)]
+        turns = [i for turn in zip_longest(*ranked) for i in turn if i]
+        n = min(MAX_TEMPLATES, EXPOSURES_PER_VISIT * len(near))
+        sets.append((sorted(turns[:n], key=lambda i: i["mjd"]), turns[n : n + SPARES]))
+    return sets
+
+
 def place(image: dict) -> tuple:
     """The detector and the distance from its edge, to half an arcsecond."""
     return image["obs_id"].split("_")[-2], round(image["edge"] * 7200)
@@ -175,9 +193,9 @@ def place(image: dict) -> tuple:
 def select_images(
     images: list[dict], start: float, end: float, max_visits: int
 ) -> tuple[dict, dict]:
-    """({band: (science visits, template visits to try in turn)}, {band: why it has none}).
+    """({band: (science visits, template sets to try in turn)}, {band: why it has none}).
 
-    Each visit is its best images and their spares. Science images come from the newest max_visits
+    Each is its best images and their spares. Science images come from the newest max_visits
     visits in [start, end]. Templates come from the band's earliest visits, whatever the dates, as
     those are the likeliest to predate the source.
     """
@@ -195,7 +213,7 @@ def select_images(
         earlier = [visit for visit in every if visit[-1]["mjd"] < science[0][0]["mjd"]]
         chosen[band] = (
             [best(visit, EXPOSURES_PER_VISIT) for visit in science],
-            [best(visit, MAX_TEMPLATES) for visit in earlier[:MAX_TEMPLATE_VISITS]],
+            template_sets(earlier),
         )
     return chosen, refused
 
@@ -308,10 +326,13 @@ def measure_band(ra, dec, band, science, choices, work: Path) -> dict:
             if len(again["points"]) > len(result["points"]):
                 result = again
     ra, dec = result["position"]
+    used = {label(name) for point in result["points"] for name in point["templates"]}
+    dates = [i["mjd"] for i in templates if i["obs_id"] in used or not used]
     return {
         "photometry": [photometry_point(point, band) for point in result["points"]],
         "left_out": missing + [f"{label(o['image'])}: {o['why']}" for o in result["left_out"]],
-        "templates_from": iso_date(templates[0]["mjd"]),
+        "templates_from": iso_date(min(dates)),
+        "templates_to": iso_date(max(dates)),
         "position": {"ra": ra, "dec": dec, "measured": result["offset"] is not None},
         "offset_arcsec": result["offset"] and round(result["offset"], 3),
     }
@@ -370,8 +391,9 @@ def run_from_skyportal_inputs(payload: dict, resource_id: str = "obj", work_dir=
         return {"status": "failure", "message": "No usable measurement. " + "; ".join(notes)}
     skipped = sum(len(result["left_out"]) for result in bands.values())
     measured = {point["filter"].upper() for point in photometry}
-    against = [f"{bands[band]['templates_from']} ({band})" for band in sorted(measured)]
-    message = f"{len(photometry)} Roman flux(es) measured against images from {', '.join(against)}"
+    first = min(bands[band]["templates_from"] for band in measured)
+    last = max(bands[band]["templates_to"] for band in measured)
+    message = f"{len(photometry)} Roman flux(es) measured against images from {first} to {last}"
     if skipped:
         message += f"; {skipped} exposure(s) left out"
     without = sorted({*bands, *failed} - measured)
