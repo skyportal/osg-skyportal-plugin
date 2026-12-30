@@ -174,7 +174,7 @@ uv run python register_analysis_service.py \
 ### Roman WFI forced photometry
 
 Measures the flux left at the source's position after subtracting earlier Roman images,
-with [roman-phot](https://github.com/boom-astro/sfft-rs/tree/main/phot). In each filter,
+with [roman-phot](https://github.com/boom-astro/skydiff/tree/main/phot). In each filter,
 two exposures of every visit (half a day at most) between `start_date` and `end_date` are
 measured against up to six images from the first 10 days of the position, whatever the dates,
 and the fluxes against each are averaged. If none of those images gives a flux, later ones are
@@ -193,7 +193,7 @@ left out, and why, are listed per filter in `results.bands`. SkyPortal's Roman f
 and saves the points. A request runs for about 2 minutes in one filter and 7 in every filter, but
 it can wait hours for a slot, so register the service with a `--timeout` of a day.
 
-The image is published by [boom-astro/sfft-rs](https://github.com/boom-astro/sfft-rs) on every
+The image is published by [boom-astro/skydiff](https://github.com/boom-astro/skydiff) on every
 merge; [`containers/README.md`](containers/README.md) says how to move to a newer one.
 
 ```bash
