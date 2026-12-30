@@ -34,6 +34,7 @@ DEFAULTS = {
     "num_walkers": None,  # None -> sampler picks 2*ndim
     "smooth_times": 100,  # dense observer-frame grid for a smooth overlay
     "band_system": "AB",
+    "min_texplosion": -60.0,  # tighter than MOSFiT's -500 d default
 }
 
 # SkyPortal ZTF filter -> MOSFiT band letter. Emitting these with instrument
@@ -62,7 +63,14 @@ def _resolve_redshift(payload: dict) -> float | None:
         return None
     from astropy.table import Table
 
-    table = Table.read(src, format="ascii.csv")
+    try:
+        table = Table.read(src, format="ascii.csv")
+    except Exception:  # noqa: BLE001 — bare scalar or empty string rather than CSV
+        try:
+            value = float(src)
+        except (TypeError, ValueError):
+            return None
+        return None if value != value else value
     if len(table) == 0 or "redshift" not in table.colnames:
         return None
     # A missing/masked redshift is NaN through float(); return None so we fall
@@ -313,6 +321,35 @@ def _patch_mosfit_cache_writable() -> None:
     mc.Converter._osg_cache_patched = True
 
 
+def _truthy(val: Any) -> bool:
+    return str(val or "").strip().lower() in ("true", "1", "yes", "t")
+
+
+def _parameter_paths_for_model(
+    source: str, outdir: Path, min_texplosion: float | None
+) -> list[str]:
+    """Tighten MOSFiT's default -500 d texplosion lower bound when present on
+    the model, writing a patched parameters.json into outdir."""
+    if min_texplosion is None:
+        return ["parameters.json"]
+    try:
+        import mosfit
+
+        base = Path(mosfit.__file__).parent / "models" / source / "parameters.json"
+        if not base.is_file():
+            return ["parameters.json"]
+        cfg = json.loads(base.read_text())
+        texp = cfg.get("texplosion")
+        if not isinstance(texp, dict) or float(texp.get("min_value", 0.0)) >= min_texplosion:
+            return ["parameters.json"]
+        texp["min_value"] = float(min_texplosion)
+        out = outdir / "parameters_override.json"
+        out.write_text(json.dumps(cfg))
+        return [str(out)]
+    except Exception:  # noqa: BLE001 — fall back to MOSFiT's bundled defaults
+        return ["parameters.json"]
+
+
 def run_from_skyportal_inputs(
     payload: dict[str, Any], *, outdir: Path | None = None, resource_id: str = "obj", seed: int = 42
 ) -> dict[str, Any]:
@@ -342,9 +379,27 @@ def run_from_skyportal_inputs(
             "source": source,
             "n_detections": n_det,
         }
+    z = _resolve_redshift(payload) or float(params.get("redshift") or 0.0)
+    if _truthy(params.get("require_redshift")) and z <= 0:
+        return {
+            "status": "failure",
+            "message": "mosfit fit requires a redshift, and the source has none.",
+            "source": source,
+            "n_detections": n_det,
+        }
+    if z > 0 and "redshift" not in event[resource_id]:
+        event[resource_id]["redshift"] = [{"value": f"{z:.6f}", "source": "1"}]
     # The event file's stem is the event name MOSFiT's local fetcher derives.
     event_path = outdir / f"{resource_id}.json"
     event_path.write_text(json.dumps(event))
+
+    min_texp_raw = params.get("min_texplosion", DEFAULTS["min_texplosion"])
+    min_texp = (
+        float(min_texp_raw)
+        if min_texp_raw is not None and str(min_texp_raw).strip() != ""
+        else None
+    )
+    param_paths = _parameter_paths_for_model(source, outdir, min_texp)
 
     iterations = int(params["iterations"])
     burn = int(params.get("burn", iterations // 2))
@@ -357,7 +412,7 @@ def run_from_skyportal_inputs(
         cuda=False,
         events=[str(event_path)],
         models=[source],
-        parameter_paths=["parameters.json"],
+        parameter_paths=param_paths,
         iterations=iterations,
         burn=burn,
         num_walkers=params.get("num_walkers"),

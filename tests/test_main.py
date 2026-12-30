@@ -1232,3 +1232,47 @@ def test_roman_forced_phot_needs_v3_cpus_whatever_the_config(plugin_cfg, last_su
 
     assert '(Microarch >= "x86_64-v3")' in requirements("roman_forced_phot")
     assert "Microarch" not in requirements("roman_slitless")
+
+
+def test_enrich_extinction_populates_mosfit_and_jax_snana_without_overwriting(monkeypatch):
+    monkeypatch.setattr(main, "_lookup_obj_ebv", lambda rid: 0.25 if rid == "ZTF1" else None)
+
+    mosfit_in = {"analysis_parameters": {"wrapper": "mosfit"}}
+    main._enrich_extinction("mosfit", "ZTF1", mosfit_in)
+    assert mosfit_in["analysis_parameters"]["ebv"] == 0.25
+
+    jax_in = {"analysis_parameters": {"wrapper": "jax_snana"}}
+    main._enrich_extinction("jax_snana", "ZTF1", jax_in)
+    assert jax_in["analysis_parameters"]["mwebv"] == 0.25
+
+    # Explicit value must win over ORM lookup.
+    explicit = {"analysis_parameters": {"wrapper": "mosfit", "ebv": 0.05}}
+    main._enrich_extinction("mosfit", "ZTF1", explicit)
+    assert explicit["analysis_parameters"]["ebv"] == 0.05
+
+
+def test_insufficient_data_reason_checks_mosfit_require_redshift():
+    phot = (
+        "mjd,filter,mag,magerr,flux,fluxerr,limiting_mag\n"
+        "61370.5,ztfg,18.8,0.05,110,5,20.5\n"
+        "61371.5,ztfr,18.9,0.05,100,5,20.5\n"
+    )
+    no_z = {
+        "resource_id": "ZTF1",
+        "inputs": {
+            "photometry": phot,
+            "redshift": "redshift\n--\n",
+            "analysis_parameters": {"wrapper": "mosfit", "require_redshift": True},
+        },
+    }
+    assert "redshift" in (main._insufficient_data_reason(no_z) or "")
+
+    with_z = {
+        "resource_id": "ZTF1",
+        "inputs": {
+            "photometry": phot,
+            "redshift": "redshift\n0.1\n",
+            "analysis_parameters": {"wrapper": "mosfit", "require_redshift": True},
+        },
+    }
+    assert main._insufficient_data_reason(with_z) is None

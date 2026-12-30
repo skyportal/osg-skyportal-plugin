@@ -450,8 +450,45 @@ def alma_job_sizing(staged_bytes: int, params: dict, defaults: dict) -> dict:
     return sizing
 
 
+def _lookup_obj_ebv(resource_id: str | None) -> float | None:
+    """Best-effort Galactic E(B-V) lookup via SkyPortal's in-pod ORM. Returns
+    None when running standalone or when the object has no finite E(B-V)."""
+    if not resource_id:
+        return None
+    try:
+        import math
+
+        import sqlalchemy as sa
+        from baselayer.app.models import DBSession
+        from skyportal.models import Obj
+
+        with DBSession() as session:
+            obj = session.scalars(sa.select(Obj).where(Obj.id == resource_id)).first()
+            if obj is None or obj.ebv is None:
+                return None
+            val = float(obj.ebv)
+            return round(val, 5) if math.isfinite(val) and val >= 0 else None
+    except Exception:  # noqa: BLE001 — standalone mode or DB/dustmap unavailable
+        return None
+
+
+def _enrich_extinction(wrapper: str, resource_id: str | None, inputs: dict) -> None:
+    """Populate Galactic E(B-V) for MOSFiT/jax-snana when not passed explicitly."""
+    key = {"mosfit": "ebv", "jax_snana": "mwebv"}.get(wrapper)
+    if not key or not isinstance(inputs, dict):
+        return
+    params = dict(inputs.get("analysis_parameters") or {})
+    existing = params.get(key)
+    if existing is not None and str(existing).strip() != "":
+        return
+    ebv = _lookup_obj_ebv(resource_id)
+    if ebv is not None:
+        params[key] = ebv
+        inputs["analysis_parameters"] = params
+
+
 def _stage_wrapper_job(
-    cfg: dict, params: dict, inputs: dict, cluster_uuid: str
+    cfg: dict, params: dict, inputs: dict, cluster_uuid: str, resource_id: str | None = None
 ) -> tuple[dict, str | None, list[str]]:
     """Build submit overrides, an OSDF output URL when wrapper-mode is requested,
     and the OSDF objects staged as inputs, which the job's end removes."""
@@ -490,6 +527,8 @@ def _stage_wrapper_job(
             if url:
                 params.setdefault(key, Path(url).name)
         inputs["analysis_parameters"] = params
+
+    _enrich_extinction(wrapper, resource_id or inputs.get("resource_id"), inputs)
 
     # Absolute paths: with spool, HTCondor resolves relative transfer paths
     # against Iwd, which doubles them (staging/uuid/staging/uuid/...).
@@ -753,7 +792,7 @@ def submit_job(
 
     cluster_uuid = uuid.uuid4().hex
     wrapper_overrides, osdf_output_url, osdf_staged = _stage_wrapper_job(
-        cfg, params, inputs, cluster_uuid
+        cfg, params, inputs, cluster_uuid, resource_id=resource_id
     )
 
     # Per-wrapper resource floors (GW searches need more disk/memory/runtime).
@@ -950,7 +989,9 @@ def submit_jobs_batch(cfg: dict, items: list[dict]) -> list[tuple[int, int]]:
         cluster_uuid = uuid.uuid4().hex
         job_dir = staging_root / cluster_uuid
         job_dir.mkdir(parents=True, exist_ok=True)
-        (job_dir / "inputs.json").write_text(json.dumps(it.get("inputs") or {}))
+        it_inputs = it.get("inputs") or {}
+        _enrich_extinction(wrapper, it.get("resource_id"), it_inputs)
+        (job_dir / "inputs.json").write_text(json.dumps(it_inputs))
         # oracle: fetch the BOOM alert metadata + reference cutout and ship them
         # with this proc. ",<path>,..." so they append after $(inputs_json); "" when
         # nothing was staged.
@@ -1157,6 +1198,15 @@ def _insufficient_data_reason(item: dict) -> str | None:
             n = bridge.count_detections(inputs)
             if n < 2:
                 return f"Not enough detections to fit (need at least 2, have {n})."
+            if backend == "mosfit" and str(params.get("require_redshift", "")).strip().lower() in (
+                "true",
+                "1",
+                "yes",
+                "t",
+            ):
+                z = bridge._resolve_redshift(inputs) or float(params.get("redshift") or 0.0)
+                if z <= 0:
+                    return "mosfit fit requires a redshift, and the source has none."
     except Exception as e:  # noqa: BLE001
         log(f"input check skipped for {item.get('resource_id')}: {e!r}")
     return None

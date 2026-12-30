@@ -226,7 +226,9 @@ def run_from_skyportal_inputs(payload: dict, resource_id: str = "obj", work_dir:
         return {"status": "failure", "message": reason, "source": source}
     mjd, flux, ferr, band = lightcurve_arrays(payload)
     z = _resolve_redshift(payload)
-    mwebv = _to_float(params.get("mwebv")) or 0.0
+    mwebv = _to_float(params.get("mwebv"))
+    if mwebv is None:
+        mwebv = _to_float(params.get("ebv")) or 0.0
 
     settings: dict[str, Any] = {}
     if params.get("fitwin_trest"):
