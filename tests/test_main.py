@@ -646,9 +646,8 @@ def test_submit_desc_is_remote_safe(plugin_cfg, last_submit_desc):
     )
     # Target OSPool Linux/x86_64 (+ x86_64-v3 for the AVX2 torch/jax wheels); don't
     # ship the local executable.
-    assert (
-        last_submit_desc["requirements"]
-        == '(Arch == "X86_64") && (OpSys == "LINUX") && (Microarch >= "x86_64-v3")'
+    assert last_submit_desc["requirements"].startswith(
+        '(Arch == "X86_64") && (OpSys == "LINUX") && (Microarch >= "x86_64-v3") && '
     )
     assert last_submit_desc["transfer_executable"] == "False"
     # The schedd event log violates OSPool's home-dir policy for remote submit.
@@ -1210,6 +1209,32 @@ def test_roman_forced_phot_runs_on_cpus(plugin_cfg, last_submit_desc):
     assert "request_gpus" not in last_submit_desc
     assert last_submit_desc["request_memory"] == "4096MB"
     assert "roman_forced_phot_bridge.py" in last_submit_desc["transfer_input_files"]
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_a_restarted_job_avoids_its_last_machines_unless_it_needs_a_gpu(
+    plugin_cfg, last_submit_desc, batch
+):
+    def submitted(gpus):
+        item = {
+            "analysis_name": "x",
+            "resource_id": "2026wpy",
+            "callback_url": None,
+            "callback_method": "POST",
+            "inputs": {"analysis_parameters": {"request_gpus": gpus}},
+        }
+        if batch:
+            main.submit_jobs_batch(plugin_cfg, [item])
+        else:
+            main.submit_job(plugin_cfg, **item)
+        return last_submit_desc
+
+    cpu = submitted(0)
+    assert cpu["job_machine_attrs"] == "Machine"
+    assert cpu["job_machine_attrs_history_length"] == "4"
+    for i in (1, 2, 3):
+        assert f"(TARGET.Machine =!= MY.MachineAttrMachine{i})" in cpu["requirements"]
+    assert "MachineAttrMachine" not in submitted(1)["requirements"]
 
 
 @pytest.mark.parametrize("batch", [False, True])

@@ -704,6 +704,12 @@ def _apply_gpu_and_image(submit_desc: dict, params: dict, defaults: dict) -> Non
         require = params.get("require_gpus", defaults.get("require_gpus", ""))
         if require:
             submit_desc["require_gpus"] = require
+    else:
+        # Not for GPU jobs: too few machines fit them.
+        submit_desc["job_machine_attrs"] = "Machine"
+        submit_desc["job_machine_attrs_history_length"] = "4"
+        for i in (1, 2, 3):
+            submit_desc["requirements"] += f" && (TARGET.Machine =!= MY.MachineAttrMachine{i})"
 
 
 def _apply_igwn_ap(submit_desc: dict, params: dict, defaults: dict) -> None:
