@@ -308,6 +308,7 @@ def answer(points=(), left_out=(), offset=None):
         "left_out": list(left_out),
         "position": [10.0, 60.0] if offset is None else [10.00001, 60.0],
         "offset": offset,
+        "detected": offset is not None,
     }
 
 
@@ -446,19 +447,22 @@ def test_one_failed_band_leaves_the_others(monkeypatch, tmp_path):
     assert out["results"]["failed"] == {"F158": "no stars"}
 
 
-def test_a_filter_without_a_position_of_its_own_is_measured_at_the_last_one(monkeypatch, tmp_path):
+def test_a_filter_where_the_source_is_faint_is_measured_where_the_best_one_shows_it(
+    monkeypatch, tmp_path
+):
     images = [image(m, b) for m in (61300.0, 61350.0) for b in ("F087", "F129", "F146", "F158")]
     monkeypatch.setattr(fp, "find_images", lambda *a, **k: images)
     asked = []
 
-    def measure(ra, dec, band, *a):
-        asked.append((band, ra))
+    def measure(ra, dec, band, science, choices, work, known):
+        asked.append((band, ra, known))
+        flux = {"F129": 30.0, "F146": 20.0}.get(band, 2.0)
         return {
-            "photometry": [{"mjd": 61350.0, "filter": band.lower(), "ra": ra}],
+            "photometry": [{"filter": band.lower(), "ra": ra, "flux": flux, "fluxerr": 1.0}],
             "left_out": [],
             "templates_from": "2026-09-17",
             "templates_to": "2026-09-24",
-            "position": {"ra": ra + 1e-5, "dec": dec, "measured": band in ("F129", "F146")},
+            "position": {"ra": ra + flux / 1e6, "dec": dec, "measured": flux > 10},
         }
 
     monkeypatch.setattr(fp, "measure_band", measure)
@@ -467,12 +471,12 @@ def test_a_filter_without_a_position_of_its_own_is_measured_at_the_last_one(monk
         "analysis_parameters": {"start_date": "2026-11-01"},
     }
     out = fp.run_from_skyportal_inputs(payload, work_dir=tmp_path)
-    first = [(band, 10.0) for band in ("F087", "F129", "F146", "F158")]
-    assert sorted(asked[:4]) == first and asked[4:] == [("F158", 10.00001)]
+    assert sorted(asked[:4]) == [(b, 10.0, False) for b in ("F087", "F129", "F146", "F158")]
+    assert sorted(asked[4:]) == [(b, 10.00003, True) for b in ("F087", "F158")]
     points = out["results"]["photometry"]
     assert [(p["filter"], p["ra"]) for p in points] == [
-        ("f087", 10.0),
+        ("f087", 10.00003),
         ("f129", 10.0),
         ("f146", 10.0),
-        ("f158", 10.00001),
+        ("f158", 10.00003),
     ]

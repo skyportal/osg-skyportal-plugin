@@ -184,7 +184,7 @@ subtracted; `templates_from` and `templates_to` give their dates. The longest ex
 detector's edge. The worker measures four filters at a time and downloads the next images
 meanwhile, only the part of each file that it reads. Where the transient is bright enough, its
 position is measured from the difference images and the fluxes are taken there; filters where it
-is too faint use the position from the last filter before them.
+is too faint use the position from the filter that shows it best.
 
 `results.photometry` holds one point per exposure: `mjd`, `filter`, `flux` and `fluxerr` in
 nJy (`zp` 31.4), the image and templates used, and how far (`zp_offset`, mag) its zero point is
