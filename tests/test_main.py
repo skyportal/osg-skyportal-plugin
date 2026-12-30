@@ -1232,3 +1232,51 @@ def test_roman_forced_phot_needs_v3_cpus_whatever_the_config(plugin_cfg, last_su
 
     assert '(Microarch >= "x86_64-v3")' in requirements("roman_forced_phot")
     assert "Microarch" not in requirements("roman_slitless")
+
+
+def test_insufficient_data_reason_checks_redshift_for_redback_and_fiesta():
+    phot = (
+        "mjd,filter,mag,magerr,flux,fluxerr,limiting_mag\n"
+        "61370.5,ztfg,18.8,0.05,110,5,20.5\n"
+        "61371.5,ztfr,18.9,0.05,100,5,20.5\n"
+    )
+    redback_no_z = {
+        "resource_id": "ZTF1",
+        "inputs": {
+            "photometry": phot,
+            "redshift": "redshift\n--\n",
+            "analysis_parameters": {"backend": "redback"},
+        },
+    }
+    assert "redshift" in (main._insufficient_data_reason(redback_no_z) or "")
+
+    redback_with_z = {
+        "resource_id": "ZTF1",
+        "inputs": {
+            "photometry": phot,
+            "redshift": "redshift\n0.1\n",
+            "analysis_parameters": {"backend": "redback"},
+        },
+    }
+    assert main._insufficient_data_reason(redback_with_z) is None
+
+    fiesta_req_z = {
+        "resource_id": "ZTF1",
+        "inputs": {
+            "photometry": phot,
+            "redshift": "redshift\n--\n",
+            "analysis_parameters": {"source": "ArnettModel", "require_redshift": True},
+        },
+    }
+    assert "redshift" in (main._insufficient_data_reason(fiesta_req_z) or "")
+
+    # Phenomenological models don't need a redshift even if require_redshift is passed.
+    fiesta_phenom = {
+        "resource_id": "ZTF1",
+        "inputs": {
+            "photometry": phot,
+            "redshift": "redshift\n--\n",
+            "analysis_parameters": {"source": "BazinModel", "require_redshift": True},
+        },
+    }
+    assert main._insufficient_data_reason(fiesta_phenom) is None

@@ -1157,6 +1157,25 @@ def _insufficient_data_reason(item: dict) -> str | None:
             n = bridge.count_detections(inputs)
             if n < 2:
                 return f"Not enough detections to fit (need at least 2, have {n})."
+            if backend == "redback":
+                z = bridge._resolve_redshift(inputs) or float(params.get("redshift") or 0.0)
+                if z <= 0:
+                    return "redback needs a redshift to set the distance, and the source has none."
+            elif backend == "fiesta" and str(
+                params.get("require_redshift", "")
+            ).strip().lower() in (
+                "true",
+                "1",
+                "yes",
+                "t",
+            ):
+                sources = params.get("sources") or [params.get("source", "")]
+                if isinstance(sources, str):
+                    sources = [s.strip() for s in sources.split(",") if s.strip()]
+                if any(str(s).strip().lower() not in _FIESTA_PHENOMENOLOGICAL for s in sources):
+                    z = bridge._resolve_redshift(inputs) or float(params.get("redshift") or 0.0)
+                    if z <= 0:
+                        return "fiesta fit requires a redshift, and the source has none."
     except Exception as e:  # noqa: BLE001
         log(f"input check skipped for {item.get('resource_id')}: {e!r}")
     return None

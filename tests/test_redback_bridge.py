@@ -33,9 +33,18 @@ def test_prior_ranges_override_wins_over_trigger_time():
 
 @pytest.mark.parametrize("model", MODELS)
 def test_no_trigger_time_is_data_anchored(model):
-    """Without trigger_time, t0 keeps its data-anchored (min_mjd +/- window) prior."""
+    """Without trigger_time, t0 spans 30 d before min_mjd up to min_mjd."""
     b = redback_bridge._prior_bounds(model, {}, 60000.0)
-    assert b["t0"] == (60000.0 - 15.0, 60000.0 + 10.0)
+    assert b["t0"] == (60000.0 - 30.0, 60000.0)
+
+
+def test_arnett_priors_cover_sn_ia_regime():
+    """Arnett priors must allow SN Ia nickel fractions (>0.4) and velocities (>12000 km/s)."""
+    priors = redback_bridge._model_registry()["arnett"]["priors"]
+    f_lo, f_hi = priors["f_nickel"]
+    v_lo, v_hi = priors["vej"]
+    assert f_lo < 0.05 and f_hi >= 0.8
+    assert v_lo <= 3000.0 and v_hi >= 20000.0
 
 
 @pytest.mark.parametrize("model", MODELS)
