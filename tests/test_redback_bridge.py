@@ -66,3 +66,36 @@ def test_subthreshold_forced_photometry_is_not_a_detection(tmp_path):
         {"photometry": str(csv)}
     )
     assert n_det == 1 and len(times) == 1
+
+
+def test_model_lightcurve_preserves_original_skyportal_filter_keys(tmp_path, monkeypatch):
+    """Mapped bands (lsstg -> g, ztfi -> i) must be emitted under their native
+    SkyPortal filter names so overlays match photometry keys."""
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("astropy")
+
+    csv = tmp_path / "phot.csv"
+    csv.write_text(
+        "mjd,filter,mag,magerr,flux,fluxerr,limiting_mag\n"
+        "60000.0,lsstg,20.0,0.05,36,1.5,24.0\n"
+        "60001.0,ztfi,19.5,0.05,57,2.0,20.5\n"
+    )
+    labels = redback_bridge._band_labels({"photometry": str(csv)})
+    assert labels == {"g": ["lsstg"], "i": ["ztfi"]}
+
+    class FakeSource:
+        def bandmag(self, params, filt, times):
+            return np.full(len(times), 19.0 if filt == "g" else 20.0)
+
+    monkeypatch.setattr(redback_bridge, "_build_source", lambda *a, **k: FakeSource())
+    curve = redback_bridge._model_lightcurve(
+        "arnett",
+        {"redshift": 0.1, "lum_dist": 1e27},
+        {"t0": 59990.0, "f_nickel": 0.3, "mej": 1.4, "vej": 10000.0},
+        ["g", "i"],
+        np.array([1.0, 2.0]),
+        band_labels=labels,
+    )
+    assert set(curve) == {"lsstg", "ztfi"}
+    assert curve["lsstg"][0][1] == pytest.approx(19.0)
+    assert curve["ztfi"][0][1] == pytest.approx(20.0)

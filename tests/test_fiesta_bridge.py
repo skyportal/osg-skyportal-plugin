@@ -48,3 +48,23 @@ def test_bright_forced_photometry_still_counts(tmp_path):
     # A high-SNR forced-photometry point is a real detection and must be kept.
     payload = _payload(tmp_path, ["100.0,ztfg,19.0,0.05,1000,20,20.5"])  # SNR 50
     assert fiesta_bridge.count_detections(payload) == 1
+
+
+def test_drop_unsupported_filters_skips_unrecognized_bands(monkeypatch):
+    import sys
+    import types
+
+    class FakeFilter:
+        def __init__(self, name):
+            if name not in ("ztfg", "lsstr"):
+                raise ValueError(f"Filter {name} not recognized")
+
+    filters_mod = types.ModuleType("fiesta.filters")
+    filters_mod.Filter = FakeFilter
+    monkeypatch.setitem(sys.modules, "fiesta", types.ModuleType("fiesta"))
+    monkeypatch.setitem(sys.modules, "fiesta.filters", filters_mod)
+
+    out = fiesta_bridge._drop_unsupported_filters(
+        {"ztfg": [[1, 19, 0.1]], "gotol": [[1, 19, 0.1]], "lsstr": [[2, 20, 0.1]]}
+    )
+    assert list(out) == ["ztfg", "lsstr"]

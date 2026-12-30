@@ -305,7 +305,32 @@ def _build_source(reg: dict, fixed: dict, medians: dict):
     )
 
 
-def _model_lightcurve(source: str, fixed: dict, medians: dict, unique_bands, t_grid_days) -> dict:
+def _band_labels(payload: dict) -> dict[str, list[str]]:
+    """Map each redback bandpass name back to the original SkyPortal filter
+    name(s) present in the payload so overlays keep native keys (e.g. ztfi, lsstg)."""
+    from astropy.table import Table
+
+    table = Table.read(payload["photometry"], format="ascii.csv")
+    labels: dict[str, list[str]] = {}
+    for row in table:
+        orig = str(row["filter"])
+        mapped = _band(orig)
+        if mapped not in _SUPPORTED:
+            continue
+        lst = labels.setdefault(mapped, [])
+        if orig not in lst:
+            lst.append(orig)
+    return labels
+
+
+def _model_lightcurve(
+    source: str,
+    fixed: dict,
+    medians: dict,
+    unique_bands,
+    t_grid_days,
+    band_labels: dict[str, list[str]] | None = None,
+) -> dict:
     """Per-filter model mags at the posterior medians over ``t_grid_days`` (source
     days from t0), in the overlay shape {filter: [[mjd, med, lo, hi]]}. Medians are
     concrete, so the source builder runs eagerly here."""
@@ -320,11 +345,13 @@ def _model_lightcurve(source: str, fixed: dict, medians: dict, unique_bands, t_g
         mags = np.asarray(src.bandmag({"amplitude": 1.0}, filt, t_grid_days))
         # Drop non-finite points (e.g. epochs before the model's first phase, or
         # bands outside a model's valid range) so the overlay JSON stays clean.
-        curve[filt] = [
+        pts = [
             [float(m), float(mag), float(mag), float(mag)]
             for m, mag in zip(mjds, mags)
             if np.isfinite(mag)
         ]
+        for key in (band_labels or {}).get(filt) or [filt]:
+            curve[key] = pts
     return curve
 
 
@@ -521,7 +548,10 @@ def run_from_skyportal_inputs(
         "log_evidence_error": log_evidence_error,
     }
     try:
-        out["model_lightcurve"] = _model_lightcurve(source, fixed, medians, unique_bands, t_grid)
+        labels = _band_labels(payload)
+        out["model_lightcurve"] = _model_lightcurve(
+            source, fixed, medians, unique_bands, t_grid, band_labels=labels
+        )
     except Exception as e:  # noqa: BLE001 — a fit can succeed even if the overlay fails
         out["model_lightcurve"] = None
         out["message"] += f" (overlay unavailable: {e})"
