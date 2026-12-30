@@ -348,14 +348,16 @@ def give(program: subprocess.Popen, kind: str, images: list[dict], work: Path) -
     return missing
 
 
-def measure_band(ra, dec, band, science, choices, work: Path) -> dict:
+def measure_band(ra, dec, band, science, choices, work: Path, known=False) -> dict:
     """Photometry of one band against the first of the template choices that gives any.
 
-    Visits without a flux are then measured again with their spare images.
+    Visits without a flux are then measured again with their spare images. The position is
+    `known` if another band shows the source there.
     """
     work.mkdir(parents=True, exist_ok=True)
+    command = [PROGRAM, str(ra), str(dec), *(["known"] if known else [])]
     with subprocess.Popen(
-        [PROGRAM, str(ra), str(dec)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+        command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
     ) as program:
         missing = give(program, "exposure", [i for first, _ in science for i in first], work)
         no_template = []
@@ -383,7 +385,7 @@ def measure_band(ra, dec, band, science, choices, work: Path) -> dict:
         "left_out": missing + [f"{label(o['image'])}: {o['why']}" for o in result["left_out"]],
         "templates_from": iso_date(min(dates)),
         "templates_to": iso_date(max(dates)),
-        "position": {"ra": ra, "dec": dec, "measured": result["offset"] is not None},
+        "position": {"ra": ra, "dec": dec, "measured": result["detected"]},
         "offset_arcsec": result["offset"] and round(result["offset"], 3),
     }
 
@@ -415,18 +417,18 @@ def iso_date(mjd: float) -> str:
 def measure_bands(ra, dec, chosen: dict, work: Path, cores: int) -> tuple[dict, dict]:
     """({band: its photometry}, {band: why it failed}), measuring a band on each core.
 
-    A band where the source is too faint to centre on is measured again where the last band
-    before it found the source.
+    Bands where the source is too faint to centre on are measured again where the band that
+    shows it best found it.
     """
     done, failed = {}, {}
     # The cores left over when there are fewer bands than cores.
     os.environ["RAYON_NUM_THREADS"] = str(max(1, cores // len(chosen)))
 
-    def measure(positions: dict) -> None:
+    def measure(bands, ra, dec, known=False) -> None:
         with ThreadPoolExecutor(cores) as pool:
             runs = {
-                band: pool.submit(measure_band, *at, band, *chosen[band], work / band)
-                for band, at in positions.items()
+                band: pool.submit(measure_band, ra, dec, band, *chosen[band], work / band, known)
+                for band in bands
             }
         for band, run in runs.items():
             try:
@@ -435,15 +437,16 @@ def measure_bands(ra, dec, chosen: dict, work: Path, cores: int) -> tuple[dict, 
                 failed[band] = str(e)
                 done.pop(band, None)
 
-    measure(dict.fromkeys(chosen, (ra, dec)))
-    found, again = None, {}
-    for band, result in done.items():
-        position = result["position"]
-        if position["measured"]:
-            found = position["ra"], position["dec"]
-        elif found:
-            again[band] = found
-    measure(again)
+    def best_signal(band: str) -> float:
+        points = done[band]["photometry"]
+        return max((point["flux"] / point["fluxerr"] for point in points), default=0)
+
+    measure(chosen, ra, dec)
+    seen = [band for band, result in done.items() if result["position"]["measured"]]
+    if seen:
+        position = done[max(seen, key=best_signal)]["position"]
+        again = [band for band in done if band not in seen]
+        measure(again, position["ra"], position["dec"], known=True)
     return done, failed
 
 
