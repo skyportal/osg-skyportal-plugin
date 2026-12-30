@@ -55,6 +55,56 @@ def _resolve_redshift(payload: dict) -> float | None:
     return None if value != value else value  # value != value is True only for NaN
 
 
+_DEDUPE_DAYS = 1e-3  # ~86 s: collapse duplicate alert + forced-phot rows
+_MAX_UNBINNED_DETS = 200
+_BIN_DAYS = 0.5
+_MAX_OVERLAY_MAG = 32.0
+
+
+def _dedupe_detections(
+    dets: list[tuple[float, str, float, float]],
+) -> list[tuple[float, str, float, float]]:
+    """Collapse same-epoch alert + forced-phot detections in the same filter,
+    keeping the smaller-error measurement."""
+    out: list[tuple[float, str, float, float]] = []
+    for row in sorted(dets, key=lambda d: (d[1], d[0])):
+        if out and out[-1][1] == row[1] and abs(row[0] - out[-1][0]) <= _DEDUPE_DAYS:
+            if row[3] < out[-1][3]:
+                out[-1] = row
+        else:
+            out.append(row)
+    return sorted(out)
+
+
+def _bin_dense_detections(
+    dets: list[tuple[float, str, float, float]],
+    max_dets: int = _MAX_UNBINNED_DETS,
+    bin_days: float = _BIN_DAYS,
+) -> list[tuple[float, str, float, float]]:
+    """Inverse-variance bin very dense light curves (> max_dets) per filter so
+    1000-point LSST/AGN sources don't spend hours in SMC."""
+    if len(dets) <= max_dets:
+        return dets
+    import math
+
+    buckets: dict[tuple[str, int], list[tuple[float, float, float]]] = {}
+    for mjd, filt, mag, err in dets:
+        buckets.setdefault((filt, int(math.floor(mjd / bin_days))), []).append((mjd, mag, err))
+    binned: list[tuple[float, str, float, float]] = []
+    for (filt, _), rows in buckets.items():
+        if len(rows) == 1:
+            mjd, mag, err = rows[0]
+            binned.append((mjd, filt, mag, err))
+            continue
+        ws = [1.0 / (max(e, 1e-4) ** 2) for _, _, e in rows]
+        wsum = sum(ws)
+        mjd = sum(t * w for (t, _, _), w in zip(rows, ws)) / wsum
+        mag = sum(m * w for (_, m, _), w in zip(rows, ws)) / wsum
+        err = 1.0 / math.sqrt(wsum)
+        binned.append((mjd, filt, mag, err))
+    return sorted(binned)
+
+
 def _write_data_file(payload: dict, outdir: Path) -> tuple[Path, float, list[str], int]:
     """Convert SkyPortal photometry to the `time filter mag magerr` data file
     fiesta's ``load_event_data`` reads. Detections are written with their error;
@@ -124,6 +174,8 @@ def _write_data_file(payload: dict, outdir: Path) -> tuple[Path, float, list[str
         lim = _limit_mag(row)
         if lim is not None:
             nondets.append((mjd, filt, lim))
+
+    dets = _bin_dense_detections(_dedupe_detections(dets))
 
     # Keep the single most-recent upper limit before the first detection (pins
     # the explosion epoch — "not there yet") plus every upper limit within the
@@ -285,7 +337,9 @@ def _build_fiesta_prior(
     return ConstrainedPrior(pl)
 
 
-def _fiesta_model_lightcurve(model, posterior, fixed, filters, trigger_time, n_samples=50):
+def _fiesta_model_lightcurve(
+    model, posterior, fixed, filters, trigger_time, n_samples=50, mag_max=_MAX_OVERLAY_MAG
+):
     """Per-filter median + 16/84 apparent-mag curves on an MJD grid, via the
     model's own predict() over posterior samples (for the photometry overlay)."""
     import numpy as np
@@ -316,9 +370,14 @@ def _fiesta_model_lightcurve(model, posterior, fixed, filters, trigger_time, n_s
         lo = np.nanpercentile(A, 16, axis=0)
         hi = np.nanpercentile(A, 84, axis=0)
         out[f] = [
-            [float(mjd[i]), float(med[i]), float(lo[i]), float(hi[i])]
+            [
+                float(mjd[i]),
+                float(med[i]),
+                float(min(lo[i], mag_max)),
+                float(min(hi[i], mag_max)),
+            ]
             for i in range(len(times))
-            if np.isfinite(med[i])
+            if np.isfinite(med[i]) and med[i] <= mag_max
         ]
     return out
 
@@ -462,8 +521,11 @@ def run_from_skyportal_inputs(
         "outdir": str(outdir),
     }
     try:
+        mag_cap = min(
+            _MAX_OVERLAY_MAG, (global_mags[1] + 6.0) if global_mags[1] else _MAX_OVERLAY_MAG
+        )
         result["model_lightcurve"] = _fiesta_model_lightcurve(
-            model, posterior, fixed, filters, trigger_time
+            model, posterior, fixed, filters, trigger_time, mag_max=mag_cap
         )
     except Exception as e:  # noqa: BLE001 — overlay data is best-effort
         result["model_lightcurve_error"] = repr(e)

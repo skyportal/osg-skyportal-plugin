@@ -66,3 +66,69 @@ def test_subthreshold_forced_photometry_is_not_a_detection(tmp_path):
         {"photometry": str(csv)}
     )
     assert n_det == 1 and len(times) == 1
+
+
+def test_dedupe_and_bin_collapses_same_epoch_and_dense_curves():
+    rows = [
+        (60000.1000, 19.2, 0.12, "ztfg"),
+        (60000.1003, 19.0, 0.05, "ztfg"),
+    ]
+    out = redback_bridge._dedupe_and_bin(rows)
+    assert len(out) == 1 and out[0][1] == pytest.approx(19.0)
+
+    dense = [(60000.0 + 0.01 * i, 19.0, 0.1, "ztfg") for i in range(250)]
+    assert len(redback_bridge._dedupe_and_bin(dense)) < 20
+
+
+def test_model_lightcurve_emits_uncertainty_bands_and_clips_faint_tail(monkeypatch):
+    np = pytest.importorskip("numpy")
+
+    class FakeSource:
+        def __init__(self, offset):
+            self.offset = offset
+
+        def bandmag(self, params, filt, times):
+            return np.array([19.0 + self.offset, 21.0 + self.offset, 60.0])
+
+    monkeypatch.setattr(
+        redback_bridge, "_build_source", lambda reg, fixed, draw: FakeSource(draw["f_nickel"])
+    )
+    samples = {
+        "t0": np.array([59990.0, 59990.0, 59990.0, 59990.0]),
+        "f_nickel": np.array([0.1, 0.3, 0.5, 0.7]),
+        "mej": np.array([1.0, 1.2, 1.4, 1.6]),
+        "vej": np.array([9000.0, 10000.0, 11000.0, 12000.0]),
+    }
+    medians = {k: float(np.median(v)) for k, v in samples.items()}
+    curve = redback_bridge._model_lightcurve(
+        "arnett",
+        {"redshift": 0.1, "lum_dist": 1e27},
+        medians,
+        ["ztfg"],
+        np.array([1.0, 10.0, 50.0]),
+        samples=samples,
+        mag_max=30.0,
+    )
+    assert len(curve["ztfg"]) == 2  # 60 mag point clipped
+    assert curve["ztfg"][0][2] < curve["ztfg"][0][1] < curve["ztfg"][0][3]
+
+
+def test_fit_quality_error_rejects_collapsed_and_diverged_fits():
+    np = pytest.importorskip("numpy")
+    collapsed = {"t0": np.full(10, 60000.0), "f_nickel": np.full(10, 0.02)}
+    assert "collapsed" in (redback_bridge._fit_quality_error(collapsed, [], [], [], None) or "")
+
+    healthy = {"t0": np.linspace(59990, 59995, 10)}
+    bad_curve = {"ztfg": [[60000.0, 8.5, 8.4, 8.6], [60010.0, 9.0, 8.9, 9.1]]}
+    err = redback_bridge._fit_quality_error(
+        healthy, [60001.0, 60005.0], [19.0, 19.5], ["ztfg", "ztfg"], bad_curve
+    )
+    assert "diverged" in (err or "")
+
+    good_curve = {"ztfg": [[60000.0, 19.0, 18.8, 19.2], [60010.0, 19.5, 19.3, 19.7]]}
+    assert (
+        redback_bridge._fit_quality_error(
+            healthy, [60001.0, 60005.0], [19.1, 19.4], ["ztfg", "ztfg"], good_curve
+        )
+        is None
+    )

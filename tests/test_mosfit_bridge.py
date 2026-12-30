@@ -77,3 +77,18 @@ def test_subthreshold_forced_photometry_is_not_a_detection(tmp_path):
     dets, nondets, _band_map = mosfit_bridge._photometry_rows({"photometry": str(csv)})
     assert len(dets) == 1
     assert len(nondets) == 1
+
+
+def test_photometry_rows_dedupes_alert_and_fp_keeping_smaller_error(tmp_path):
+    import pytest
+
+    pytest.importorskip("astropy")
+    csv = tmp_path / "phot.csv"
+    csv.write_text(
+        "mjd,filter,mag,magerr,flux,fluxerr,limiting_mag\n"
+        "100.5000,ztfg,19.1,0.12,830,90,20.5\n"
+        "100.5003,ztfg,19.0,0.05,910,45,20.5\n"
+    )
+    dets, _, _ = mosfit_bridge._photometry_rows({"photometry": str(csv)})
+    assert len(dets) == 1
+    assert dets[0][5] == pytest.approx(19.0)
