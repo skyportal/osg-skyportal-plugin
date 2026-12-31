@@ -454,7 +454,7 @@ def test_a_filter_where_the_source_is_faint_is_measured_where_the_best_one_shows
     monkeypatch.setattr(fp, "find_images", lambda *a, **k: images)
     asked = []
 
-    def measure(ra, dec, band, science, choices, work, known):
+    def measure(ra, dec, band, science, choices, work, known, fetch):
         asked.append((band, ra, known))
         flux = {"F129": 30.0, "F146": 20.0}.get(band, 2.0)
         return {

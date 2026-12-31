@@ -1,0 +1,339 @@
+"""ZTF forced photometry of a source: difference imaging with skydiff's forced-phot.
+
+For each filter, IRSA's images of the field and quadrant that hold the source best are
+differenced against an image from before them, and the PSF flux is measured at the source's
+position. Cutouts are downloaded, not whole quadrants.
+
+IRSA lists only released images without a login. With one, the plugin host logs in and the
+worker gets the session cookies, never the password. The host has no forced-phot, so it only
+logs in and selects images.
+"""
+
+from __future__ import annotations
+
+import csv
+import functools
+import gzip
+import json
+import os
+import random
+import threading
+import time
+from collections import defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+
+from roman_forced_phot_bridge import edge_distance, measure_bands, parse_dates, report
+from roman_slitless_bridge import _list, _number, source_position
+
+IRSA = "https://irsa.ipac.caltech.edu"
+FILTERS = {"zg": "ztfg", "zr": "ztfr", "zi": "ztfi"}
+COLUMNS = (
+    "field,rcid,ccdid,qid,filtercode,filefracday,obsjd,exptime,seeing,maglimit,"
+    "ipac_gid,ipac_pub_date,ra1,dec1,ra2,dec2,ra3,dec3,ra4,dec4"
+)
+# IPAC's sign of a bad calibration, cloudy or blurred images, and early ones it does not release.
+GOOD = "infobits<33554432 AND maglimit>19.3 AND seeing<3.5 AND ipac_gid>0"
+PROGRAMS = {1: "public", 2: "partnership", 3: "Caltech"}
+
+DEFAULT_MAX_IMAGES = 100
+# forced-phot holds all exposures of a filter in memory, 4 MB each.
+MOST_IMAGES = 300
+# At high galactic latitudes, smaller cutouts often lack the 12 stars that forced-phot needs.
+CUTOUT_ARCMIN = 12
+EDGE_MARGIN_DEG = 1 / 60
+# Images from the days before the first one measured may already hold the source.
+TEMPLATE_GAP_DAYS = 30
+TEMPLATES = 5
+NO_IMAGES = (
+    "No released ZTF image covers this position in the requested dates "
+    "(public images are released after about two months)"
+)
+
+
+# --- The IRSA login, on the plugin host --------------------------------------------------------
+
+LOGIN_KEYS = ("irsa_username", "irsa_password")
+SESSION_COOKIE = "JOSSO_SESSIONID"
+# The session's name in the job's folder.
+SESSION_FILE = "irsa_session.json"
+
+
+class LoginError(ValueError):
+    """Why IRSA gave no session, in words that hold neither username nor password."""
+
+
+def take_login(inputs: dict, configured: dict | None = None) -> tuple[str, str] | None:
+    """Remove the IRSA username and password from a request's inputs and return them.
+
+    Without any in the request, those of the plugin's config.
+    """
+    asked = {}
+    for part in (inputs, inputs.get("analysis_parameters")):
+        if isinstance(part, dict):
+            taken = {key: part.pop(key, None) for key in LOGIN_KEYS}
+            asked.update({key: str(value) for key, value in taken.items() if value})
+    if not asked:
+        configured = configured or {}
+        asked = {f"irsa_{key}": str(value) for key, value in configured.items() if value}
+    login = tuple(asked.get(key, "") for key in LOGIN_KEYS)
+    return login if any(login) else None
+
+
+def log_in(username: str, password: str, timeout: float = 8.0) -> dict:
+    """The cookies of a new IRSA session, which lasts a week."""
+    import requests
+
+    if not (username and password):
+        raise LoginError("An IRSA login takes both a username and a password")
+    form = {"josso_cmd": "login", "josso_username": username, "josso_password": password}
+    with requests.Session() as session:
+        try:
+            session.post(
+                f"{IRSA}/account/signon/login.do", data=form, timeout=timeout, allow_redirects=False
+            )
+        except requests.RequestException as e:
+            raise LoginError(f"IRSA did not answer the login ({type(e).__name__})") from None
+        cookies = {cookie.name: cookie.value for cookie in session.cookies}
+    if cookies.get(SESSION_COOKIE) in (None, "", "-"):
+        raise LoginError("IRSA refused the username and password")
+    return cookies
+
+
+# --- The images --------------------------------------------------------------------------------
+
+
+def parse_params(payload: dict) -> dict:
+    params = payload.get("analysis_parameters") or {}
+    asked = [f.lower().removeprefix("ztf") for f in _list(params.get("filters"))]
+    most = _number(params.get("max_images"), DEFAULT_MAX_IMAGES, int)
+    return {
+        **parse_dates(params),
+        "filters": [f for f in FILTERS if not asked or f[1] in asked],
+        "max_images": min(MOST_IMAGES, max(1, most)),
+    }
+
+
+def get(url: str, query: dict, cookies: dict | None, timeout: float, tries: int) -> bytes:
+    """IRSA's answer. A 503 means too many requests from this address, so it is asked again."""
+    import requests
+
+    for k in range(tries):
+        try:
+            # Without redirects the cookies go to no other host.
+            answer = requests.get(
+                url, params=query, cookies=cookies, timeout=timeout, allow_redirects=False
+            )
+            if answer.status_code == 200:
+                return answer.content
+            why = f"status {answer.status_code}"
+            if answer.status_code < 500:
+                break
+        except requests.RequestException as e:
+            why = type(e).__name__
+        if k < tries - 1:
+            time.sleep(random.uniform(1, 5))
+    raise OSError(f"IRSA: {why}")
+
+
+def search(product: str, ra, dec, where, columns, cookies, timeout, tries) -> list[dict]:
+    """IRSA's list of the images of a product that hold a position."""
+    query = {"POS": f"{ra:.6f},{dec:.6f}", "WHERE": where, "COLUMNS": columns, "ct": "csv"}
+    url = f"{IRSA}/ibe/search/ztf/products/{product}"
+    text = get(url, query, cookies, timeout, tries).decode()
+    if not text.startswith("in_row_id"):
+        raise OSError("IRSA's list of images could not be read")
+    return list(csv.DictReader(text.splitlines()))
+
+
+def find_images(
+    ra: float, dec: float, filters, cookies=None, timeout: float = 180.0, tries: int = 8
+) -> list[dict]:
+    """The good exposures that hold the position away from their edges, oldest first."""
+    now = datetime.now(timezone.utc).isoformat(" ")
+    images = []
+    for row in search("sci", ra, dec, GOOD, COLUMNS, cookies, timeout, tries):
+        corners = [(float(row[f"ra{i}"]), float(row[f"dec{i}"])) for i in range(1, 5)]
+        edge = edge_distance(corners, ra, dec)
+        if row["filtercode"] not in filters or edge < EDGE_MARGIN_DEG:
+            continue
+        day, chip = row["filefracday"], f"c{int(row['ccdid']):02d}_o_q{row['qid']}"
+        name = f"ztf_{day}_{int(row['field']):06d}_{row['filtercode']}_{chip}"
+        images.append(
+            {
+                "obs_id": name,
+                "file": f"sci/{day[:4]}/{day[4:8]}/{day[8:]}/{name}_sciimg.fits",
+                "center": (ra, dec),
+                "filter": row["filtercode"],
+                "place": (int(row["field"]), int(row["ccdid"]), int(row["qid"])),
+                "mjd": float(row["obsjd"]) - 2400000.5 + float(row["exptime"]) / 172800,
+                "seeing": float(row["seeing"]),
+                "depth": float(row["maglimit"]),
+                "edge": edge,
+                "program": int(row["ipac_gid"]),
+                "released": row["ipac_pub_date"] <= now,
+            }
+        )
+    return sorted(images, key=lambda image: image["mjd"])
+
+
+def find_references(ra: float, dec: float, timeout: float = 180.0, tries: int = 8) -> dict:
+    """{(filter, place): IPAC's stack of good images there}, dated by its last exposure."""
+    from astropy.time import Time
+
+    columns = "field,ccdid,qid,filtercode,nframes,endobsdate"
+    stacks = {}
+    for row in search("ref", ra, dec, "nframes>0", columns, None, timeout, tries):
+        field, ccd, q = int(row["field"]), int(row["ccdid"]), int(row["qid"])
+        code = row["filtercode"]
+        name = f"ztf_{field:06d}_{code}_c{ccd:02d}_q{q}"
+        folder = f"ref/{field // 1000:03d}/field{field:06d}/{code}/ccd{ccd:02d}/q{q}"
+        stacks[code, (field, ccd, q)] = {
+            "obs_id": name,
+            "file": f"{folder}/{name}_refimg.fits",
+            "center": (ra, dec),
+            "mjd": float(Time(row["endobsdate"].split("+")[0]).mjd),
+        }
+    return stacks
+
+
+def template_sets(images: list[dict], stack: dict | None, first: float) -> list[tuple]:
+    """Templates to try in turn for exposures from `first` on: the stack, then the deepest of the
+    sharper half of the earlier exposures."""
+    before = first - TEMPLATE_GAP_DAYS
+    earlier = sorted((i for i in images if i["mjd"] < before), key=lambda i: i["seeing"])
+    sharp = earlier[: max(TEMPLATES, len(earlier) // 2)]
+    deep = sorted(sharp, key=lambda i: -i["depth"])[:TEMPLATES]
+    sets = [[stack]] if stack and stack["mjd"] < before else []
+    return [(images, []) for images in [*sets, deep] if images]
+
+
+def select_images(
+    images: list[dict], stacks: dict, start: float, end: float, max_images: int
+) -> tuple[dict, dict]:
+    """({band: (exposures, template sets to try in turn)}, {band: why it has none}).
+
+    The newest exposures in [start, end] of one field and quadrant: the one with the most, where
+    those that have the source nearer to an edge than half a cutout count less.
+    """
+    chosen, refused = {}, {}
+    for code, band in FILTERS.items():
+        places = defaultdict(list)
+        for image in images:
+            if image["filter"] == code:
+                places[image["place"]].append(image)
+        best = 0.0
+        for place, held in places.items():
+            science = [i for i in held if start <= i["mjd"] <= end][-max_images:]
+            if not science:
+                continue
+            templates = template_sets(held, stacks.get((code, place)), science[0]["mjd"])
+            if not templates:
+                refused[band] = "no image from before the requested ones to subtract"
+                continue
+            coverage = sum(min(1, i["edge"] * 120 / CUTOUT_ARCMIN) for i in science)
+            if coverage > best:
+                best = coverage
+                chosen[band] = [([image], []) for image in science], templates
+    return chosen, {band: why for band, why in refused.items() if band not in chosen}
+
+
+def insufficient_data_reason(
+    payload: dict, cookies: dict | None = None, timeout: float = 10.0
+) -> str | None:
+    """Why the request cannot give photometry, or None."""
+    ra, dec = source_position(payload)
+    if ra is None:
+        return "No source position in the request"
+    params = parse_params(payload)
+    if not params["filters"]:
+        return "filters must be among g, r, i"
+    if params["start"] >= params["end"]:
+        return "start_date must come before end_date"
+    try:
+        images = find_images(ra, dec, params["filters"], cookies, timeout=timeout, tries=1)
+    except Exception:  # noqa: BLE001 — a slow or failing IRSA leaves the check to the job
+        return None
+    if any(params["start"] <= i["mjd"] <= params["end"] for i in images):
+        return None
+    return NO_IMAGES
+
+
+# --- On the worker, inside the skydiff image ---------------------------------------------------
+
+# IRSA refuses most requests from an address that already has two open.
+CONNECTIONS = threading.Semaphore(2)
+
+
+def take_session(path: Path) -> dict | None:
+    """The cookies sent with the job, whose file is deleted."""
+    try:
+        return json.loads(path.read_text())
+    except FileNotFoundError:
+        return None
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def is_partner(cookies: dict) -> bool:
+    """Whether the session shows unreleased partnership images, at a field that has them."""
+    where = f"ipac_gid=2 AND obsjd>{time.time() / 86400 + 2440587.5 - 400:.1f}"
+    return bool(search("sci", 260.0, 58.0, where, "obsjd", cookies, 180.0, 8))
+
+
+def download(image: dict, folder: Path, cookies: dict | None = None) -> Path:
+    """A cutout around the source, with that of the exposure's mask beside it."""
+    ra, dec = image["center"]
+    query = {"center": f"{ra:.6f},{dec:.6f}", "size": f"{CUTOUT_ARCMIN}arcmin", "gzip": "true"}
+    path = folder / Path(image["file"]).name
+    for kind in ("mskimg", "sciimg") if "sciimg" in path.name else ("refimg",):
+        file = image["file"].replace("sciimg", kind)
+        with CONNECTIONS:
+            data = get(f"{IRSA}/ibe/data/ztf/products/{file}", query, cookies, 90.0, 40)
+        try:
+            (folder / Path(file).name).write_bytes(gzip.decompress(data))
+        except EOFError:
+            raise OSError("cut short") from None
+    return path
+
+
+def run_from_skyportal_inputs(payload: dict, resource_id: str = "obj", work_dir=".") -> dict:
+    work = Path(work_dir).resolve()
+    cookies = take_session(work / SESSION_FILE)
+    ra, dec = source_position(payload)
+    if ra is None:
+        return {"status": "failure", "message": "No source position in the request"}
+    params = parse_params(payload)
+    images = find_images(ra, dec, params["filters"], cookies)
+    if cookies and all(i["released"] for i in images) and not is_partner(cookies):
+        why = "The IRSA login shows no partnership images. Without one, public images are measured."
+        return {"status": "failure", "message": why}
+    chosen, refused = select_images(
+        images, find_references(ra, dec), params["start"], params["end"], params["max_images"]
+    )
+    if not chosen:
+        why = "; ".join(f"{band}: {reason}" for band, reason in refused.items()) or NO_IMAGES
+        return {"status": "failure", "message": why}
+
+    cores = int(os.environ.get("OSG_NUM_CPUS", "1"))
+    fetch = functools.partial(download, cookies=cookies)
+    bands, failed = measure_bands(ra, dec, chosen, work, cores, fetch)
+    out = report(bands, {**refused, **failed}, "ZTF")
+    if out["status"] == "success":
+        add_programs(out, images)
+    return out
+
+
+def add_programs(out: dict, images: list[dict]) -> None:
+    """Mark each point with its image's program and whether that image is released."""
+    by_name = {image["obs_id"]: image for image in images}
+    counts = defaultdict(int)
+    for point in out["results"]["photometry"]:
+        image = by_name[point["obs_id"]]
+        point.update(programid=image["program"], released=image["released"])
+        if not image["released"]:
+            counts[PROGRAMS[image["program"]]] += 1
+    out["results"]["not_released"] = dict(counts)
+    if counts:
+        told = " and ".join(f"{n} from {name} images" for name, n in counts.items())
+        out["message"] += f"; {told} that are not public"
