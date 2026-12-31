@@ -1,0 +1,33 @@
+{
+  "wrapper": ["ztf_forced_phot"],
+  "start_date": {
+    "type": "string",
+    "title": "First date to measure (UT)",
+    "description": "An image from at least 30 days before the first one measured is subtracted, so start before the source appeared."
+  },
+  "end_date": {
+    "type": "string",
+    "title": "Last date to measure (UT)",
+    "description": "Leave blank for every image since the first date."
+  },
+  "filters": {
+    "type": "string",
+    "title": "Filters",
+    "description": "Comma-separated, e.g. g,r. Leave blank for g, r and i."
+  },
+  "max_images": {
+    "type": "number",
+    "title": "Most images per filter",
+    "description": "The newest images are kept, at most 300, or 240 with stacks.",
+    "default": 100
+  },
+  "stack_days": {
+    "type": "number",
+    "title": "Days to stack",
+    "description": "Average the images in windows of this many days. 0 gives every image.",
+    "default": 0
+  },
+  "request_cpus": {"type": "number", "default": 3},
+  "request_memory": {"type": "number", "default": 4096},
+  "max_runtime_seconds": {"type": "number", "default": 14400}
+}

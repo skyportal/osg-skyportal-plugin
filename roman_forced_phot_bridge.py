@@ -50,20 +50,25 @@ EDGE_MARGIN_DEG = 15 / 3600
 NO_IMAGES = "No public Roman image covers this position in the requested dates"
 
 
-def parse_params(payload: dict) -> dict:
+def parse_dates(params: dict) -> dict:
     from astropy.time import Time
-
-    params = payload.get("analysis_parameters") or {}
 
     def mjd(name, default):
         value = params.get(name)
         return default if value in (None, "") else float(Time(str(value).replace(" ", "T")).mjd)
 
-    asked = [b.upper() for b in _list(params.get("filters"))]
     return {
         "start": mjd("start_date", 0.0),
         # a date alone means through the end of that day
         "end": mjd("end_date", 1e6) + (len(str(params.get("end_date") or "")) == 10),
+    }
+
+
+def parse_params(payload: dict) -> dict:
+    params = payload.get("analysis_parameters") or {}
+    asked = [b.upper() for b in _list(params.get("filters"))]
+    return {
+        **parse_dates(params),
         "bands": [b for b in BANDS if not asked or b in asked],
         "max_visits": max(1, _number(params.get("max_visits"), DEFAULT_MAX_VISITS, int)),
     }
@@ -328,8 +333,8 @@ def ask(program: subprocess.Popen, command: str) -> dict:
     return json.loads(answer)
 
 
-def give(program: subprocess.Popen, kind: str, images: list[dict], work: Path) -> list[str]:
-    """Hand images to roman-phot one by one, while the next ones are downloaded.
+def give(program: subprocess.Popen, kind: str, images: list[dict], work: Path, fetch) -> list[str]:
+    """Hand images to roman-phot one by one, while the next ones are downloaded by `fetch`.
 
     Returns those that could not be downloaded, and why.
     """
@@ -337,7 +342,7 @@ def give(program: subprocess.Popen, kind: str, images: list[dict], work: Path) -
     with ThreadPoolExecutor(AHEAD) as pool:
         for image in images:
             more = islice(left, AHEAD - len(coming))
-            coming.extend(pool.submit(download, i, work) for i in more)
+            coming.extend(pool.submit(fetch, i, work) for i in more)
             try:
                 path = coming.popleft().result()
             except OSError as e:
@@ -348,21 +353,22 @@ def give(program: subprocess.Popen, kind: str, images: list[dict], work: Path) -
     return missing
 
 
-def measure_band(ra, dec, band, science, choices, work: Path, known=False) -> dict:
+def measure_band(ra, dec, band, science, choices, work: Path, known=False, fetch=None) -> dict:
     """Photometry of one band against the first of the template choices that gives any.
 
     Visits without a flux are then measured again with their spare images. The position is
     `known` if another band shows the source there.
     """
+    fetch = fetch or download
     work.mkdir(parents=True, exist_ok=True)
     command = [PROGRAM, str(ra), str(dec), *(["known"] if known else [])]
     with subprocess.Popen(
         command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
     ) as program:
-        missing = give(program, "exposure", [i for first, _ in science for i in first], work)
+        missing = give(program, "exposure", [i for first, _ in science for i in first], work, fetch)
         no_template = []
         for templates in [first for first, _ in choices] + [s for _, s in choices if s]:
-            no_template += give(program, "template", templates, work)
+            no_template += give(program, "template", templates, work, fetch)
             result = ask(program, "measure")
             if result["points"]:
                 break
@@ -372,8 +378,8 @@ def measure_band(ra, dec, band, science, choices, work: Path, known=False) -> di
         measured = {label(point["image"]) for point in result["points"]}
         lost = [visit for visit in science if measured.isdisjoint(i["obs_id"] for i in visit[0])]
         if spares := [i for _, more in lost for i in more]:
-            missing += give(program, "exposure", spares, work)
-            give(program, "template", templates, work)
+            missing += give(program, "exposure", spares, work, fetch)
+            give(program, "template", templates, work, fetch)
             again = ask(program, "measure")
             if len(again["points"]) > len(result["points"]):
                 result = again
@@ -391,7 +397,7 @@ def measure_band(ra, dec, band, science, choices, work: Path, known=False) -> di
 
 
 def label(name: str) -> str:
-    return name.removesuffix("_cal.asdf")
+    return re.sub(r"_(cal\.asdf|(sci|ref)img\.fits)$", "", name)
 
 
 def photometry_point(point: dict, band: str) -> dict:
@@ -414,7 +420,7 @@ def iso_date(mjd: float) -> str:
     return (date(1858, 11, 17) + timedelta(days=int(mjd))).isoformat()
 
 
-def measure_bands(ra, dec, chosen: dict, work: Path, cores: int) -> tuple[dict, dict]:
+def measure_bands(ra, dec, chosen: dict, work: Path, cores: int, fetch=None) -> tuple[dict, dict]:
     """({band: its photometry}, {band: why it failed}), measuring a band on each core.
 
     Bands where the source is too faint to centre on are measured again where the band that
@@ -427,7 +433,9 @@ def measure_bands(ra, dec, chosen: dict, work: Path, cores: int) -> tuple[dict, 
     def measure(bands, ra, dec, known=False) -> None:
         with ThreadPoolExecutor(cores) as pool:
             runs = {
-                band: pool.submit(measure_band, ra, dec, band, *chosen[band], work / band, known)
+                band: pool.submit(
+                    measure_band, ra, dec, band, *chosen[band], work / band, known, fetch
+                )
                 for band in bands
             }
         for band, run in runs.items():
@@ -463,17 +471,23 @@ def run_from_skyportal_inputs(payload: dict, resource_id: str = "obj", work_dir=
 
     cores = int(os.environ.get("OSG_NUM_CPUS", "1"))
     bands, failed = measure_bands(ra, dec, chosen, Path(work_dir).resolve(), cores)
-    failed = {**refused, **failed}
+    return report(bands, {**refused, **failed}, "Roman")
+
+
+def report(bands: dict, failed: dict, telescope: str) -> dict:
+    """What SkyPortal gets: the points of all bands, and a sentence about them."""
     photometry = [point for result in bands.values() for point in result.pop("photometry")]
     if not photometry:
         notes = [f"{band}: {why}" for band, why in failed.items()]
         notes += [note for result in bands.values() for note in result["left_out"]]
         return {"status": "failure", "message": "No usable measurement. " + "; ".join(notes)}
     skipped = sum(len(result["left_out"]) for result in bands.values())
-    measured = {point["filter"].upper() for point in photometry}
+    measured = {band for band in bands if any(p["filter"] == band.lower() for p in photometry)}
     first = min(bands[band]["templates_from"] for band in measured)
     last = max(bands[band]["templates_to"] for band in measured)
-    message = f"{len(photometry)} Roman flux(es) measured against images from {first} to {last}"
+    message = (
+        f"{len(photometry)} {telescope} flux(es) measured against images from {first} to {last}"
+    )
     if skipped:
         message += f"; {skipped} exposure(s) left out"
     without = sorted({*bands, *failed} - measured)

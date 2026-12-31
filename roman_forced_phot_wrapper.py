@@ -32,7 +32,7 @@ def run(inputs: dict) -> dict:
     return run_from_skyportal_inputs(inputs, work_dir=work)
 
 
-def main() -> int:
+def main(run=run) -> int:
     try:
         bundle = bundle_for_skyportal(run(load_inputs()))
     except Exception as e:  # noqa: BLE001 — every failure becomes a SkyPortal "failure"

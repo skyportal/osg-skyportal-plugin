@@ -207,6 +207,49 @@ uv run python register_analysis_service.py \
     --group-ids 1
 ```
 
+### ZTF forced photometry
+
+Measures the flux left at the source's position in ZTF's images after subtracting an image from
+before the requested dates, with the same program as for Roman. In each filter, the newest
+`max_images` exposures between `start_date` and `end_date` are measured in the field and quadrant
+that cover the source best. The image subtracted is IPAC's reference if its last exposure is at
+least 30 days older than the first one measured, else the average is taken over five deep, sharp
+exposures that are. The worker downloads 12' cutouts, with two connections because IRSA refuses
+more from one address.
+
+`results.photometry` holds one point per exposure, like Roman's, with the exposure's `programid`
+(1 public, 2 partnership, 3 Caltech) and whether it is `released`. All points of a filter share
+the errors of the image subtracted: for a supernova on a bright galaxy, they were up to 4 µJy off
+together. Downloads take about 2 s per exposure, and the measurement less than 1 s.
+
+With `stack_days`, the points are weighted means over windows of that many days, each window
+starting with an exposure. Up to 60 exposures from at least 30 days before the first one measured
+are measured too. Their mean is taken off, as it holds the errors of the image subtracted, and
+their scatter widens the errors if those are too small. With fewer than 10, neither is done and the
+message says so. On ZTF images of 120 supernovae, stacks of 30 days at galaxies without a source
+scattered by 1.06 times their errors, and by 2.2 times without the baseline. They reach about
+magnitude 21.7 in r (5 sigma), a week 21.5.
+
+Without a login, IRSA only gives released images, about two months after a public exposure. With
+the username and password of an account that sees partnership images, those are measured too. The
+login is taken from the request's inputs (`irsa_username`, `irsa_password`) or from `irsa` in the
+config. The plugin logs in once and drops the password before anything is stored; the job gets
+the session cookies in a file of its own, which is deleted when the job has read it. If IRSA
+refuses the login, the request fails instead of falling back on released images. Do not add the
+login to the form of the service, where SkyPortal would show and store it. SkyPortal must limit
+who sees points that are not `released`; `results.not_released` counts them.
+
+```bash
+uv run python register_analysis_service.py \
+    --name ZTF_FORCED_PHOT_OSG --display "ZTF forced photometry (OSG)" \
+    --listener-url http://<plugin-host>:7100/analysis/ztf_forced_phot_osg \
+    --analysis-type meta_analysis \
+    --input-data-types \
+    --optional-params-json "$(cat examples/ztf_forced_phot_osg_parameters.json)" \
+    --timeout 86400 \
+    --group-ids 1
+```
+
 ## How it works
 
 - Submits a wrapper job (e.g. `fiesta_wrapper.py` + `fiesta_bridge.py`) to the OSG AP.

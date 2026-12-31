@@ -192,6 +192,12 @@ services:
                     # non-detections, forced photometry, cross-matches) so the worker
                     # adds the rare-class score of flare.rare. false (default): no score.
                     use_boom_rare: false
+                irsa:
+                    # IRSA account for ztf_forced_phot, which measures partnership images
+                    # with it and released ones without. A login in the request
+                    # (irsa_username, irsa_password) goes first.
+                    username: null
+                    password: null
                 # Per-job scratch dir (inputs.json, etc.). Created on demand.
                 staging_dir: staging
                 auth:
