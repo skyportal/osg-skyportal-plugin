@@ -369,6 +369,11 @@ WRAPPER_DEFAULT_IMAGE = {
     # roman-phot (Roman difference imaging and forced photometry), published by boom-astro/skydiff.
     "roman_forced_phot": "docker://ghcr.io/boom-astro/skydiff:sha-5621504",
     "ztf_forced_phot": "docker://ghcr.io/boom-astro/skydiff:sha-79d3f2e",
+    # Joint GW (gw-speed-limit CUDA) + kilonova (FIESTA Bu2026_MLP) runtime;
+    # see containers/gw-kn-gpu.def (per-request singularity_image overrides).
+    "gw_kn": (
+        "/cvmfs/singularity.opensciencegrid.org/nuclear-multimessenger-astronomy/gw-kn-gpu:latest"
+    ),
 }
 
 # The GW searches pull whole .gwf frame files (O4 hoft frames are ~1.5 GB each,
@@ -403,6 +408,15 @@ WRAPPER_DEFAULT_RESOURCES = {
         "request_disk": 2048,
         "max_runtime_seconds": 14400,
         "cpu_requirements": '(Microarch >= "x86_64-v3")',
+    },
+    # Joint GW + KN nested sampling needs a GPU (~35-40 s/fit vs ~15 min CPU)
+    # plus disk headroom for IGWN .gwf frames.
+    "gw_kn": {
+        "request_gpus": 1,
+        "request_cpus": 2,
+        "request_memory": 8192,
+        "request_disk": 16384,
+        "max_runtime_seconds": 7200,
     },
 }
 
@@ -492,6 +506,10 @@ WRAPPER_FILES = {
             "services/imaging/roman_slitless_wrapper.py",
         ],
     ),
+    "gw_kn": (
+        "gw_kn_wrapper.py",
+        ["gw_kn_bridge.py", "gw_kn_physics.py", "fiesta_bridge.py", "igwn_strain.py"],
+    ),
 }
 _FIESTA_FILES = (
     "services/lightcurves/fiesta_wrapper.py",
@@ -509,7 +527,7 @@ def _wrapper_spec(wrapper: str, plugin_dir: Path) -> tuple[str, list]:
     entry, extras = WRAPPER_FILES.get(wrapper, _FIESTA_FILES)
     names = [entry, *extras]
     wrapper_files = [(plugin_dir / n).resolve() for n in names]
-    if wrapper in ("pygrb", "aframe"):
+    if wrapper in ("pygrb", "aframe", "gw_kn"):
         pelican_bin = (plugin_dir / "pelican").resolve()
         if pelican_bin.exists():
             wrapper_files.append(pelican_bin)
@@ -605,6 +623,7 @@ def _stage_wrapper_job(
         "roman_slitless",
         "roman_forced_phot",
         "ztf_forced_phot",
+        "gw_kn",
     ) or params.get("use_wrapper", cfg.get("defaults", {}).get("use_wrapper", False))
     if not use_wrapper:
         return {}, None, []
@@ -1292,6 +1311,10 @@ def _insufficient_data_reason(item: dict) -> str | None:
             from services.surveys import survey_sim_bridge
 
             return survey_sim_bridge.insufficient_data_reason(inputs)
+        if wrapper == "gw_kn":
+            import gw_kn_bridge
+
+            return gw_kn_bridge.insufficient_data_reason(inputs)
         if wrapper == "roman_slitless":
             from services.imaging import roman_slitless_bridge
 
@@ -2083,6 +2106,8 @@ class AnalysisHandler(tornado.web.RequestHandler):
                     params.setdefault("wrapper", "roman_forced_phot")
                 elif "ztf_forced_phot" in name:
                     params.setdefault("wrapper", "ztf_forced_phot")
+                elif "gw_kn" in name or "gw-kn" in name or "gwkn" in name:
+                    params.setdefault("wrapper", "gw_kn")
                 elif "redback" in name:
                     # Its own named wrapper (own CVMFS image + GPU resources); the
                     # backend selects the redback bridge inside the shared fiesta wrapper.

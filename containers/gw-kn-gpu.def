@@ -1,0 +1,33 @@
+# Joint GW + kilonova GPU runtime: gw-speed-limit (compiled CPU + CUDA kernels)
+# + FIESTA (Bu2026_MLP / Bu2025_MLP baked) + gwdatafind/gwpy for IGWN strain.
+#
+#   apptainer build --fakeroot --mksquashfs-args "-processors 1" gw-kn-gpu.sif gw-kn-gpu.def
+Bootstrap: docker
+From: nvidia/cuda:12.6.3-devel-ubuntu24.04
+
+%post
+    set -e
+    export PIP_BREAK_SYSTEM_PACKAGES=1 DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get install -y python3 python3-pip python3-dev git cmake ninja-build build-essential
+    apt-get clean && rm -rf /var/lib/apt/lists/*
+
+    pip3 install uv
+    uv pip install --system --break-system-packages \
+        "jax[cuda12]" fiestaem blackjax "ripplegw>=0.4" gwdatafind gwpy \
+        scikit-build-core ninja
+
+    # Build gw-speed-limit with portable CPU (-march=native off) and CUDA kernels
+    # targeting Turing through Hopper GPUs (sm_75/80/86/89/90).
+    git clone --depth 1 https://github.com/speed-limits/gw-speed-limit.git /tmp/gw-speed-limit
+    CMAKE_ARGS="-DGWSL_CUDA=ON -DGWSL_NATIVE=OFF -DCMAKE_CXX_STANDARD=17 -DCMAKE_CUDA_ARCHITECTURES=75;80;86;89;90" \
+        uv pip install --system --break-system-packages --no-build-isolation --no-deps /tmp/gw-speed-limit
+    rm -rf /tmp/gw-speed-limit
+
+    # Bake the KN surrogates into the read-only image.
+    python3 -c "from fiesta.surrogates.manage_surrogates import download_surrogate; download_surrogate('Bu2025_MLP'); download_surrogate('Bu2026_MLP')"
+
+    python3 -c "import fiesta, gwsl.kernels as k, jax; print('jax', jax.__version__, 'cpu:', k.available('cpu'), 'cuda:', k.available('CUDA'))"
+
+%runscript
+    exec python3 "$@"
