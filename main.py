@@ -751,6 +751,10 @@ def _stage_wrapper_job(
         from services.surveys import survey_sim_staging
 
         transfer += [str(p) for p in survey_sim_staging.stage(cfg, inputs, job_dir, log=log)]
+    if wrapper == "gw_kn":
+        import gw_kn_staging
+
+        transfer += [str(p) for p in gw_kn_staging.stage(cfg, inputs, job_dir, log=log)]
 
     # Cross-job JAX compile cache: ship a shared pre-warmed cache dir in so repeat
     # fits reuse compiled kernels. Fiesta-only (periodfind doesn't use JAX).
@@ -1174,6 +1178,12 @@ def submit_jobs_batch(cfg: dict, items: list[dict]) -> list[tuple[int, int]]:
             from services.surveys import survey_sim_staging
 
             staged = survey_sim_staging.stage(cfg, it.get("inputs") or {}, job_dir, log=log)
+            if staged:
+                extra_files = "".join("," + str(p) for p in staged)
+        elif wrapper == "gw_kn":
+            import gw_kn_staging
+
+            staged = gw_kn_staging.stage(cfg, it.get("inputs") or {}, job_dir, log=log)
             if staged:
                 extra_files = "".join("," + str(p) for p in staged)
         osdf_url = (out_prefix.rstrip("/") + f"/{cluster_uuid}.json") if out_prefix else ""
@@ -2164,6 +2174,7 @@ class AnalysisHandler(tornado.web.RequestHandler):
             "flare",
             "survey_sim",
             "ztf_forced_phot",
+            "gw_kn",
         ):
             _dispatch(self.cfg, item)
             self.write({"status": "pending", "queued": True})

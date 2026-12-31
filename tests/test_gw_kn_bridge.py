@@ -10,6 +10,7 @@ import pytest
 
 import gw_kn_bridge
 import gw_kn_physics
+import gw_kn_staging
 import gw_kn_wrapper
 
 
@@ -68,6 +69,141 @@ def test_insufficient_data_reason_checks():
         )
         is None
     )
+    # UI one-click flow: gcn_dateobs + resource_id (ra/dec resolved by gw_kn_staging).
+    assert (
+        gw_kn_bridge.insufficient_data_reason(
+            {
+                "resource_id": "ZTF26aaaaaaa",
+                "photometry": "mjd,filter,mag,magerr\n57983,ztfg,17.5,0.05\n",
+                "analysis_parameters": {"gcn_dateobs": "2017-08-17T12:41:04.43"},
+            }
+        )
+        is None
+    )
+    # Multi-candidate batch mode.
+    assert (
+        gw_kn_bridge.insufficient_data_reason(
+            {
+                "candidates": [{"resource_id": "ZTF1", "photometry": "a"}],
+                "analysis_parameters": {"gcn_dateobs": "2017-08-17T12:41:04.43"},
+            }
+        )
+        is None
+    )
+
+
+def test_staging_resolves_source_sky_and_gcn_dateobs(tmp_path, monkeypatch):
+    assert gw_kn_staging.iso_to_gps("2017-08-17T12:41:04.43") == pytest.approx(
+        1187008882.43, abs=1e-3
+    )
+
+    class _FakeResp:
+        def __init__(self, data):
+            self._data = data
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"data": self._data}
+
+    def _fake_get(url, headers=None, timeout=None):
+        if url.endswith("/api/sources/ZTF1"):
+            return _FakeResp({"ra": 197.450374, "dec": -23.381495, "redshift": 0.0098})
+        if url.endswith("/api/sources/ZTF2"):
+            return _FakeResp({"ra": 198.1, "dec": -22.5, "redshift": None})
+        raise AssertionError(f"unexpected URL {url}")
+
+    monkeypatch.setattr(gw_kn_staging.requests, "get", _fake_get)
+    cfg = {"skyportal": {"base_url": "http://sp.test", "api_token": "tok123"}}
+    inputs = {
+        "resource_id": "ZTF1",
+        "photometry": "mjd,filter,mag,magerr\n57983,ztfg,17.5,0.05\n",
+        "candidates": [{"resource_id": "ZTF2", "photometry": "p2"}],
+        "analysis_parameters": {"gcn_dateobs": "2017-08-17T12:41:04.43"},
+    }
+    gw_kn_staging.stage(cfg, inputs, tmp_path)
+    staged = json.loads((tmp_path / "inputs.json").read_text())
+    p = staged["analysis_parameters"]
+    assert p["trigger_time"] == pytest.approx(1187008882.43, abs=1e-3)
+    assert p["ra"] == pytest.approx(197.450374)
+    assert p["dec"] == pytest.approx(-23.381495)
+    assert p["redshift"] == pytest.approx(0.0098)
+    assert staged["candidates"][0]["ra"] == pytest.approx(198.1)
+    assert staged["candidates"][0]["dec"] == pytest.approx(-22.5)
+
+
+def test_batch_loads_gw_strain_once_and_ranks_candidates(tmp_path, monkeypatch):
+    load_calls = []
+
+    def _fake_load(params, outdir):
+        load_calls.append(params)
+        return {"trigger_gps": 1187008882.43, "detectors": ["H1", "L1", "V1"]}
+
+    bf_map = {"ZTF_low": -4.2, "ZTF_best": 9.8, "ZTF_mid": 1.1}
+
+    def _fake_run(sub_payload, *, outdir=None, resource_id="obj", seed=1, _gw_data=None):
+        assert _gw_data is not None
+        rf = Path(outdir) / f"{resource_id}.json"
+        rf.write_text(json.dumps({"log_z_joint": 100.0, "log_bayes_factor_assoc_err": 0.3}))
+        return {
+            "status": "success",
+            "message": "ok",
+            "log_bayes_factor": bf_map[resource_id],
+            "posterior_medians": {"d_L": 43.5},
+            "n_detections": 8,
+            "json_result_file": str(rf),
+        }
+
+    monkeypatch.setattr(gw_kn_bridge, "_load_gw_fd", _fake_load)
+    monkeypatch.setattr(gw_kn_bridge, "run_from_skyportal_inputs", _fake_run)
+
+    payload = {
+        "analysis_parameters": {"trigger_time": 1187008882.43},
+        "candidates": [
+            {"resource_id": "ZTF_low", "ra": 197.0, "dec": -23.0, "photometry": "p1"},
+            {"resource_id": "ZTF_best", "ra": 197.45, "dec": -23.38, "photometry": "p2"},
+            {"resource_id": "ZTF_mid", "ra": 198.0, "dec": -22.0, "photometry": "p3"},
+        ],
+    }
+    res = gw_kn_bridge.run_batch_from_skyportal_inputs(payload, outdir=tmp_path)
+    assert len(load_calls) == 1
+    assert res["status"] == "success"
+    assert res["log_bayes_factor"] == pytest.approx(9.8)
+    data = json.loads(Path(res["json_result_file"]).read_text())
+    assert [c["resource_id"] for c in data["ranked_candidates"]] == [
+        "ZTF_best",
+        "ZTF_mid",
+        "ZTF_low",
+    ]
+
+
+def test_wrapper_batch_dry_run_and_prewarm_cli(tmp_path, monkeypatch, capsys):
+    res = gw_kn_wrapper.run(
+        {
+            "candidates": [{"resource_id": "ZTF1"}, {"resource_id": "ZTF2"}],
+            "analysis_parameters": {"dry_run": True},
+        }
+    )
+    assert res["status"] == "success"
+    assert len(res["ranked_candidates"]) == 2
+
+    called = {}
+
+    def _fake_prewarm(cache_dir, **kwargs):
+        called["cache_dir"] = str(cache_dir)
+        called.update(kwargs)
+        return Path(cache_dir)
+
+    monkeypatch.setattr(gw_kn_bridge, "prewarm_jax_cache", _fake_prewarm)
+    rc = gw_kn_wrapper.main(
+        ["--prewarm-cache", str(tmp_path / "jcache"), "--coupling", "coupled", "--n-live", "512"]
+    )
+    assert rc == 0
+    assert called["coupling"] == "coupled"
+    assert called["n_live"] == 512
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "success"
 
 
 def test_gps_to_mjd_gw170817():
@@ -144,6 +280,11 @@ def test_main_wrapper_spec_and_gpu_submit(plugin_cfg, last_submit_desc):
         "igwn_strain.py",
     }.issubset(basenames)
 
+    cache_dir = Path(plugin_cfg["staging_dir"]) / "prewarmed_jax_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    (cache_dir / "entry.bin").write_bytes(b"xla")
+    plugin_cfg["jax_cache_dir"] = str(cache_dir)
+
     main.submit_job(
         plugin_cfg,
         analysis_name="gw_kn_osg",
@@ -159,3 +300,5 @@ def test_main_wrapper_spec_and_gpu_submit(plugin_cfg, last_submit_desc):
     assert desc["arguments"] == "python3 gw_kn_wrapper.py"
     assert int(desc["request_gpus"]) == 1
     assert "gw-kn-gpu:latest" in desc["+SingularityImage"]
+    assert "JAX_COMPILATION_CACHE_DIR=prewarmed_jax_cache" in desc["environment"]
+    assert str(cache_dir.resolve()) in desc["transfer_input_files"]

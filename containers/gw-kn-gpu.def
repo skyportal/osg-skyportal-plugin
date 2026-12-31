@@ -2,6 +2,9 @@
 # + FIESTA (Bu2026_MLP / Bu2025_MLP baked) + gwdatafind/gwpy for IGWN strain.
 #
 #   apptainer build --fakeroot --mksquashfs-args "-processors 1" gw-kn-gpu.sif gw-kn-gpu.def
+#
+# Pre-warm a shared jax_cache_dir on a matching GPU node to skip cold XLA compile:
+#   apptainer exec --nv gw-kn-gpu.sif python3 gw_kn_wrapper.py --prewarm-cache ./jax_cache
 Bootstrap: docker
 From: nvidia/cuda:12.6.3-devel-ubuntu24.04
 

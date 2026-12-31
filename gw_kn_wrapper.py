@@ -53,13 +53,43 @@ def _materialize_inputs(inputs: dict[str, Any]) -> dict[str, Any]:
             path = Path(f"{key}.csv")
             path.write_text(val)
             inputs[key] = str(path)
+    candidates = inputs.get("candidates")
+    if isinstance(candidates, list):
+        for idx, cand in enumerate(candidates):
+            if not isinstance(cand, dict):
+                continue
+            rid = str(cand.get("resource_id") or f"cand_{idx}")
+            for key in ("photometry", "redshift"):
+                val = cand.get(key)
+                if isinstance(val, str) and "\n" in val:
+                    path = Path(f"{rid}_{key}.csv")
+                    path.write_text(val)
+                    cand[key] = str(path)
     return inputs
 
 
 def run(inputs: dict[str, Any]) -> dict[str, Any]:
     params = inputs.get("analysis_parameters") or {}
     dry_run = str(params.get("dry_run", "")).strip().lower() in ("true", "1", "yes", "t")
+    candidates = inputs.get("candidates")
     if dry_run:
+        if isinstance(candidates, list) and candidates:
+            ranked = [
+                {
+                    "resource_id": str(c.get("resource_id") or f"cand_{i}"),
+                    "status": "success",
+                    "log_bayes_factor_assoc": round(2.0 - 0.5 * i, 3),
+                }
+                for i, c in enumerate(candidates)
+            ]
+            return {
+                "status": "success",
+                "message": f"gw_kn batch dry-run complete ({len(ranked)} candidates)",
+                "source": f"gw_kn_{params.get('source', 'Bu2026_MLP')}",
+                "log_bayes_factor": ranked[0]["log_bayes_factor_assoc"],
+                "ranked_candidates": ranked,
+                "_stub": True,
+            }
         return {
             "status": "success",
             "message": "gw_kn dry-run complete",
@@ -68,9 +98,11 @@ def run(inputs: dict[str, Any]) -> dict[str, Any]:
             "_stub": True,
         }
 
-    from gw_kn_bridge import run_from_skyportal_inputs
+    from gw_kn_bridge import run_batch_from_skyportal_inputs, run_from_skyportal_inputs
 
     inputs = _materialize_inputs(inputs)
+    if isinstance(candidates, list) and candidates:
+        return run_batch_from_skyportal_inputs(inputs)
     resource_id = inputs.get("resource_id", "obj")
     return run_from_skyportal_inputs(inputs, resource_id=resource_id)
 
@@ -128,7 +160,34 @@ def upload(bundle: dict[str, Any]) -> bool:
     return True
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    if "--prewarm-cache" in args:
+        import argparse
+
+        p = argparse.ArgumentParser(description="Pre-warm JAX compilation cache for gw_kn GPU jobs")
+        p.add_argument("--prewarm-cache", required=True, help="Target JAX_COMPILATION_CACHE_DIR")
+        p.add_argument("--source", default="Bu2026_MLP")
+        p.add_argument("--surrogate-dir", default=None)
+        p.add_argument("--filters", default="ps1::g,ps1::r,ps1::i,ps1::z")
+        p.add_argument("--coupling", choices=("extrinsic", "coupled"), default="extrinsic")
+        p.add_argument("--n-live", type=int, default=1024)
+        p.add_argument("--n-delete", type=int, default=512)
+        ns = p.parse_args(args)
+        from gw_kn_bridge import prewarm_jax_cache
+
+        out = prewarm_jax_cache(
+            ns.prewarm_cache,
+            source=ns.source,
+            surrogate_dir=ns.surrogate_dir,
+            filters=[f.strip() for f in ns.filters.split(",") if f.strip()],
+            coupling=ns.coupling,
+            n_live=ns.n_live,
+            n_delete=ns.n_delete,
+        )
+        print(json.dumps({"status": "success", "jax_cache_dir": str(out)}))
+        return 0
+
     try:
         bundle = bundle_for_skyportal(run(load_inputs()))
     except Exception as e:  # noqa: BLE001 — every failure becomes a SkyPortal "failure"

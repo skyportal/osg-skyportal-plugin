@@ -87,6 +87,23 @@ def _params(payload: dict[str, Any]) -> dict[str, Any]:
     if gcn.get("gps") is not None and params.get("trigger_time") is None:
         params["trigger_time"] = float(gcn["gps"])
         params["time_format"] = "gps"
+    if params.get("trigger_time") is None and (params.get("gcn_dateobs") or gcn.get("dateobs")):
+        import datetime as dt
+        import re
+
+        raw = str(params.get("gcn_dateobs") or gcn.get("dateobs")).strip()
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        raw = re.sub(r"\.(\d+)", lambda m: "." + (m.group(1) + "000000")[:6], raw, count=1)
+        try:
+            parsed = dt.datetime.fromisoformat(raw)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=dt.timezone.utc)
+            gps_epoch = dt.datetime(1980, 1, 6, tzinfo=dt.timezone.utc)
+            params["trigger_time"] = (parsed - gps_epoch).total_seconds() + 18.0
+            params["time_format"] = "gps"
+        except ValueError:
+            pass
     if gcn.get("ra") is not None:
         params.setdefault("ra", gcn["ra"])
     if gcn.get("dec") is not None:
@@ -126,11 +143,30 @@ def insufficient_data_reason(inputs: dict[str, Any]) -> str | None:
     params = _params(inputs)
     if _truthy(params.get("dry_run", False)):
         return None
-    if params.get("event_name") is None and params.get("trigger_time") is None:
-        return "gw_kn requires analysis_parameters.event_name, trigger_time, or gcn_event.gps."
+    gcn = inputs.get("gcn_event") or {}
+    has_trigger = (
+        params.get("event_name") is not None
+        or params.get("trigger_time") is not None
+        or params.get("gcn_dateobs") is not None
+        or gcn.get("dateobs") is not None
+    )
+    if not has_trigger:
+        return (
+            "gw_kn requires analysis_parameters.event_name, trigger_time, "
+            "gcn_dateobs, or gcn_event.gps."
+        )
+    # Multi-candidate batch mode validates candidates list instead of top-level photometry.
+    candidates = inputs.get("candidates")
+    if isinstance(candidates, list):
+        if not candidates:
+            return "gw_kn batch mode requires a non-empty candidates list."
+        return None
+    stage_from_sp = _truthy(params.get("stage_from_skyportal", True))
     if params.get("event_name") is None:
         ra_rad, dec_rad = _sky_radians(params)
-        if ra_rad is None or dec_rad is None:
+        if (ra_rad is None or dec_rad is None) and not (
+            stage_from_sp and inputs.get("resource_id")
+        ):
             return "gw_kn requires candidate sky coordinates (ra, dec)."
     phot = inputs.get("photometry")
     if not phot:
@@ -354,22 +390,14 @@ def _strain_to_frequency_data(
     return FrequencyData(f, df, data_fd, psd_fd, t_start)
 
 
-def _fetch_gw_stage(params: dict[str, Any], outdir: Path):
-    """Build ``(gw_like, gw_coords, trigger_gps, ra_rad, dec_rad, meta)``."""
-    import jax.numpy as jnp
-    import numpy as np
-    from gwsl.coordinates import SamplingCoordinates, linear_free_shift, network_weights
-    from gwsl.detectors import detector, response, sidereal_time
-    from gwsl.kernels.aligned import binned_likelihood as compiled_binned_likelihood
-    from gwsl.prior import PUBLISHED, Bounds, TidalPrior
-    from gwsl.waveforms import AMPLITUDE_PHASE
-
-    from gw_kn_physics import make_gwsl_irls_fd
+def _load_gw_fd(params: dict[str, Any], outdir: Path) -> dict[str, Any]:
+    """Fetch GW strain once for a trigger and return FrequencyData + trigger metadata."""
+    from gwsl.prior import PUBLISHED, Bounds
 
     data_source = str(params["data_source"]).strip().lower()
-    waveform = str(params["waveform"])
     f_ref = float(params["f_ref"])
     calibration_splines = None
+    default_ra = default_dec = None
 
     if data_source == "gwsl_catalogue":
         from gwsl.data import load_event
@@ -381,22 +409,17 @@ def _fetch_gw_stage(params: dict[str, Any], outdir: Path):
         trigger_gps = float(event.settings["trigger_time"])
         f_ref = float(event.settings.get("f_ref", f_ref))
         pub = PUBLISHED.get(event_name, {})
-        ra_rad, dec_rad = _sky_radians(params)
-        if ra_rad is None:
-            ra_rad = float(pub["ra"])
-        if dec_rad is None:
-            dec_rad = float(pub["dec"])
+        default_ra = float(pub["ra"]) if "ra" in pub else None
+        default_dec = float(pub["dec"]) if "dec" in pub else None
         fiducial = dict(event.fiducial)
-        t_detectors = dict(event.t_detectors)
-        prior = TidalPrior(pub["bounds"], float(pub["lambda_max"]), ra_rad, dec_rad)
+        bounds = pub["bounds"]
+        lambda_max = float(pub["lambda_max"])
+        t_detectors_default = dict(event.t_detectors)
         if _truthy(params.get("calibration", False)):
             calibration_splines = event.calibration
     else:
         detectors = list(params["detectors"])
         trigger_gps = _to_gps(float(params["trigger_time"]), str(params["time_format"]))
-        ra_rad, dec_rad = _sky_radians(params)
-        if ra_rad is None or dec_rad is None:
-            raise ValueError("ra and dec are required for non-catalogue GW runs")
         duration = float(params["duration"])
         psd_seconds = float(params["psd_seconds"])
         sample_rate = int(params["sample_rate"])
@@ -446,12 +469,6 @@ def _fetch_gw_stage(params: dict[str, Any], outdir: Path):
             f_max=float(params["f_max"]),
             sample_rate=sample_rate,
         )
-        gmst = sidereal_time(trigger_gps)
-        t_trigger = trigger_gps - fd.t_start
-        t_detectors = {}
-        for det in detectors:
-            _, _, delay = response(detector(det), ra_rad, dec_rad, 0.0, gmst)
-            t_detectors[det] = float(t_trigger + float(delay))
         mc_mid = 0.5 * (float(params["m_c_min"]) + float(params["m_c_max"]))
         fiducial = {
             "M_c": float(params.get("fiducial_m_c", mc_mid)),
@@ -468,9 +485,71 @@ def _fetch_gw_stage(params: dict[str, Any], outdir: Path):
             d_L=(float(params["d_l_min"]), float(params["d_l_max"])),
             t_c=(-0.1, 0.1),
         )
-        prior = TidalPrior(bounds, float(params["lambda_max"]), ra_rad, dec_rad)
+        lambda_max = float(params["lambda_max"])
+        t_detectors_default = None
 
-    meta: dict[str, Any] = {"detectors": detectors, "data_source": data_source}
+    return {
+        "fd": fd,
+        "detectors": detectors,
+        "trigger_gps": trigger_gps,
+        "f_ref": f_ref,
+        "fiducial": fiducial,
+        "bounds": bounds,
+        "lambda_max": lambda_max,
+        "calibration": calibration_splines,
+        "data_source": data_source,
+        "default_ra": default_ra,
+        "default_dec": default_dec,
+        "t_detectors_default": t_detectors_default,
+    }
+
+
+def _build_gw_for_sky(
+    gw_data: dict[str, Any],
+    params: dict[str, Any],
+    ra_rad: float | None,
+    dec_rad: float | None,
+):
+    """Build ``(gw_like, gw_coords, ra_rad, dec_rad, meta)`` for one candidate sky location."""
+    import jax.numpy as jnp
+    import numpy as np
+    from gwsl.coordinates import SamplingCoordinates, linear_free_shift, network_weights
+    from gwsl.detectors import detector, response, sidereal_time
+    from gwsl.kernels.aligned import binned_likelihood as compiled_binned_likelihood
+    from gwsl.prior import TidalPrior
+    from gwsl.waveforms import AMPLITUDE_PHASE
+
+    from gw_kn_physics import make_gwsl_irls_fd
+
+    fd = gw_data["fd"]
+    detectors = gw_data["detectors"]
+    trigger_gps = gw_data["trigger_gps"]
+    f_ref = gw_data["f_ref"]
+    fiducial = gw_data["fiducial"]
+    waveform = str(params["waveform"])
+
+    if ra_rad is None:
+        ra_rad = gw_data["default_ra"]
+    if dec_rad is None:
+        dec_rad = gw_data["default_dec"]
+    if ra_rad is None or dec_rad is None:
+        raise ValueError("ra and dec are required to build GW likelihood")
+
+    gmst = sidereal_time(trigger_gps)
+    t_trigger = trigger_gps - fd.t_start
+    if (
+        gw_data["t_detectors_default"] is not None
+        and ra_rad == gw_data["default_ra"]
+        and dec_rad == gw_data["default_dec"]
+    ):
+        t_detectors = dict(gw_data["t_detectors_default"])
+    else:
+        t_detectors = {}
+        for det in detectors:
+            _, _, delay = response(detector(det), ra_rad, dec_rad, 0.0, gmst)
+            t_detectors[det] = float(t_trigger + float(delay))
+
+    meta: dict[str, Any] = {"detectors": detectors, "data_source": gw_data["data_source"]}
     fd_active = fd
     if _truthy(params.get("irls_hyperbolic", False)):
         amp, psi = AMPLITUDE_PHASE[waveform](jnp.asarray(fd.f), fiducial, f_ref)
@@ -499,13 +578,21 @@ def _fetch_gw_stage(params: dict[str, Any], outdir: Path):
         epsilon=float(params["epsilon"]),
         df_max=float(params["df_max"]),
         waveform=waveform,
-        calibration=calibration_splines,
+        calibration=gw_data["calibration"],
     )
-    gmst = sidereal_time(trigger_gps)
+    prior = TidalPrior(gw_data["bounds"], gw_data["lambda_max"], ra_rad, dec_rad)
     weights = network_weights(fd_active, detectors)
     shift = linear_free_shift(**gw_like.linear_free, waveform=waveform, f_ref=f_ref)
     coords = SamplingCoordinates(prior, weights, gmst, shift)
-    return gw_like, coords, trigger_gps, ra_rad, dec_rad, meta
+    return gw_like, coords, ra_rad, dec_rad, meta
+
+
+def _fetch_gw_stage(params: dict[str, Any], outdir: Path):
+    """Build ``(gw_like, gw_coords, trigger_gps, ra_rad, dec_rad, meta)``."""
+    gw_data = _load_gw_fd(params, outdir)
+    ra_rad, dec_rad = _sky_radians(params)
+    gw_like, coords, ra_rad, dec_rad, meta = _build_gw_for_sky(gw_data, params, ra_rad, dec_rad)
+    return gw_like, coords, gw_data["trigger_gps"], ra_rad, dec_rad, meta
 
 
 def run_joint_pe(
@@ -609,6 +696,7 @@ def run_from_skyportal_inputs(
     outdir: Path | None = None,
     resource_id: str = "obj",
     seed: int = 1,
+    _gw_data: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run joint GW+KN PE from a SkyPortal analysis payload."""
     import jax
@@ -643,7 +731,14 @@ def run_from_skyportal_inputs(
             "n_detections": n_det,
         }
 
-    gw_like, gw_coords, trigger_gps, ra_rad, dec_rad, gw_meta = _fetch_gw_stage(params, outdir)
+    if _gw_data is not None:
+        ra_rad, dec_rad = _sky_radians(params)
+        gw_like, gw_coords, ra_rad, dec_rad, gw_meta = _build_gw_for_sky(
+            _gw_data, params, ra_rad, dec_rad
+        )
+        trigger_gps = _gw_data["trigger_gps"]
+    else:
+        gw_like, gw_coords, trigger_gps, ra_rad, dec_rad, gw_meta = _fetch_gw_stage(params, outdir)
     trigger_mjd = gps_to_mjd(trigger_gps)
     redshift = fiesta_bridge._resolve_redshift(payload)
     fixed_z = float(redshift) if (redshift is not None and redshift > 0) else None
@@ -785,3 +880,226 @@ def run_from_skyportal_inputs(
         "json_result_file": str(rf),
         "outdir": str(outdir),
     }
+
+
+def run_batch_from_skyportal_inputs(
+    payload: dict[str, Any],
+    *,
+    outdir: Path | None = None,
+    seed: int = 1,
+) -> dict[str, Any]:
+    """Score multiple optical candidates against one GW trigger in a single GPU job.
+
+    Fetches the IGWN/GWOSC/catalogue strain once and reuses JAX's compilation cache
+    across every candidate in ``payload['candidates']``, returning a summary ranked
+    descending by ``log_bayes_factor_assoc``.
+    """
+    params = _params(payload)
+    source = str(params["source"])
+    coupling = str(params["coupling"]).strip().lower()
+    candidates = payload.get("candidates") or []
+    if not candidates:
+        return {"status": "failure", "message": "No candidates provided for gw_kn batch."}
+
+    if outdir is None:
+        outdir = Path(tempfile.mkdtemp(prefix="gw_kn_batch_"))
+    outdir = Path(outdir)
+    outdir.mkdir(parents=True, exist_ok=True)
+
+    gw_data = _load_gw_fd(params, outdir)
+    entries: list[dict[str, Any]] = []
+    for idx, cand in enumerate(candidates):
+        rid = str(cand.get("resource_id") or f"cand_{idx}")
+        c_dir = outdir / rid
+        c_dir.mkdir(parents=True, exist_ok=True)
+        c_params = {**params, **(cand.get("analysis_parameters") or {})}
+        for key in ("ra", "dec", "redshift"):
+            if cand.get(key) is not None:
+                c_params[key] = cand[key]
+        sub_payload = {
+            **payload,
+            "resource_id": rid,
+            "photometry": cand.get("photometry"),
+            "redshift": cand.get("redshift"),
+            "analysis_parameters": c_params,
+        }
+        try:
+            res = run_from_skyportal_inputs(
+                sub_payload, outdir=c_dir, resource_id=rid, seed=seed, _gw_data=gw_data
+            )
+            entry = {
+                "resource_id": rid,
+                "status": res.get("status", "failure"),
+                "message": res.get("message", ""),
+                "log_bayes_factor_assoc": res.get("log_bayes_factor"),
+                "posterior_medians": res.get("posterior_medians"),
+                "n_detections": res.get("n_detections"),
+            }
+            if res.get("json_result_file") and Path(res["json_result_file"]).exists():
+                detail = json.loads(Path(res["json_result_file"]).read_text())
+                for k in ("log_z_joint", "log_z_gw", "log_z_kn", "log_bayes_factor_assoc_err"):
+                    if k in detail:
+                        entry[k] = detail[k]
+            entries.append(entry)
+        except Exception as e:  # noqa: BLE001 — isolate per-candidate failures
+            entries.append({"resource_id": rid, "status": "failure", "message": repr(e)})
+
+    ranked = sorted(
+        entries,
+        key=lambda e: (
+            e.get("log_bayes_factor_assoc") is not None,
+            e.get("log_bayes_factor_assoc")
+            if e.get("log_bayes_factor_assoc") is not None
+            else float("-inf"),
+        ),
+        reverse=True,
+    )
+    rf = outdir / "gw_kn_batch_result.json"
+    rf.write_text(
+        json.dumps(
+            {
+                "model": f"gw_kn:{source}:{coupling}",
+                "trigger_gps": gw_data["trigger_gps"],
+                "detectors": gw_data["detectors"],
+                "n_candidates": len(ranked),
+                "n_succeeded": sum(1 for e in ranked if e.get("status") == "success"),
+                "ranked_candidates": ranked,
+            },
+            indent=2,
+        )
+    )
+    top = ranked[0] if ranked else {}
+    msg = f"gw_kn batch complete ({len(ranked)} candidates, top={top.get('resource_id')})"
+    if top.get("log_bayes_factor_assoc") is not None:
+        msg += f", top ln B_assoc={top['log_bayes_factor_assoc']:.2f}"
+    return {
+        "status": "success",
+        "message": msg,
+        "source": f"gw_kn_{source}",
+        "log_bayes_factor": top.get("log_bayes_factor_assoc"),
+        "json_result_file": str(rf),
+        "outdir": str(outdir),
+    }
+
+
+def prewarm_jax_cache(
+    cache_dir: str | Path,
+    *,
+    source: str = "Bu2026_MLP",
+    surrogate_dir: str | None = None,
+    filters: list[str] | None = None,
+    coupling: str = "extrinsic",
+    n_live: int = 1024,
+    n_delete: int = 512,
+    single_precision: bool = True,
+) -> Path:
+    """Populate a persistent ``JAX_COMPILATION_CACHE_DIR`` for ``gw_kn`` GPU jobs.
+
+    Compiles the ``gwsl.latent`` nested-sampling loop (1 iteration on synthetic
+    128 s H1+L1+V1 data + 2-point photometry) so subsequent OSG jobs shipping
+    ``cfg['jax_cache_dir']`` skip the ~90-180 s cold XLA compilation.
+    """
+    import os
+
+    cache_path = Path(cache_dir).resolve()
+    cache_path.mkdir(parents=True, exist_ok=True)
+    os.environ["JAX_COMPILATION_CACHE_DIR"] = str(cache_path)
+
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from fiesta.inference.likelihood import EMLikelihood
+    from fiesta.models import FluxSurrogate
+    from gwsl.coordinates import SamplingCoordinates, linear_free_shift, network_weights
+    from gwsl.data import FrequencyData
+    from gwsl.detectors import detector, response, sidereal_time
+    from gwsl.injections import design_psd
+    from gwsl.kernels.aligned import binned_likelihood as compiled_binned_likelihood
+    from gwsl.latent import latent_nested_sampling
+    from gwsl.prior import PUBLISHED, TidalPrior
+
+    from gw_kn_physics import couple_bns_ejecta, couple_extrinsic, gps_to_mjd
+
+    jax.config.update("jax_compilation_cache_dir", str(cache_path))
+
+    trigger_gps = 1187008882.43
+    duration = 128.0
+    df = 1.0 / duration
+    f = np.arange(23.0, 1024.0 + 0.5 * df, df)
+    t_start = trigger_gps + 2.0 - duration
+    t_trigger = trigger_gps - t_start
+    detectors = ["H1", "L1", "V1"]
+    pub = PUBLISHED["GW170817"]
+    ra, dec = float(pub["ra"]), float(pub["dec"])
+    gmst = sidereal_time(trigger_gps)
+
+    psd = {}
+    data = {}
+    t_detectors = {}
+    for det in detectors:
+        fp, sp = design_psd(det)
+        psd[det] = 5.0 * np.exp(np.interp(np.log(f), np.log(fp), np.log(sp)))
+        data[det] = np.zeros(f.size, dtype=complex)
+        _, _, delay = response(detector(det), ra, dec, 0.0, gmst)
+        t_detectors[det] = float(t_trigger + float(delay))
+    fd = FrequencyData(f, df, data, psd, t_start)
+    fiducial = {
+        "M_c": 1.1975,
+        "q": 0.9,
+        "chi_1": 0.0,
+        "chi_2": 0.0,
+        "lambda_1": 0.0,
+        "lambda_2": 0.0,
+    }
+    gw_like = compiled_binned_likelihood(
+        fd,
+        detectors,
+        trigger_gps,
+        20.0,
+        fiducial,
+        t_detectors,
+        epsilon=0.3,
+        df_max=4.0,
+        waveform="IMRPhenomD_NRTidalv2",
+        calibration=None,
+    )
+    prior = TidalPrior(pub["bounds"], float(pub["lambda_max"]), ra, dec)
+    weights = network_weights(fd, detectors)
+    shift = linear_free_shift(**gw_like.linear_free, waveform="IMRPhenomD_NRTidalv2", f_ref=20.0)
+    coords = SamplingCoordinates(prior, weights, gmst, shift)
+
+    band_list = list(filters or ["ps1::g", "ps1::r", "ps1::i", "ps1::z"])
+    t_mjd = gps_to_mjd(trigger_gps)
+    em_data = {b: np.array([[t_mjd + 1.0, 18.0, 0.1], [t_mjd + 2.0, 18.8, 0.1]]) for b in band_list}
+    enable_x64 = _enable_x64_ctx()
+    with enable_x64(not single_precision):
+        kn_model = FluxSurrogate(name=source, filters=band_list, directory=surrogate_dir)
+        kn_like = EMLikelihood(
+            kn_model, em_data, trigger_time=t_mjd, data_tmin=0.3, data_tmax=10.0, error_budget=0.75
+        )
+
+    kn_priors = (
+        DEFAULT_BU2026_EXTRINSIC_PRIORS
+        if coupling == "extrinsic"
+        else DEFAULT_BU2026_COUPLED_PRIORS
+    )
+    couple_fn = couple_extrinsic if coupling == "extrinsic" else couple_bns_ejecta
+    joint_prior = JointPrior(coords, kn_priors)
+    joint_like = JointLikelihood(gw_like, kn_like, couple_fn=couple_fn, kn_x64=not single_precision)
+    dtype = jnp.float32 if single_precision else jnp.float64
+    latent_nested_sampling(
+        joint_like,
+        joint_prior,
+        joint_prior.box(2000.0),
+        n_live=n_live,
+        n_delete=n_delete,
+        mode_keys=["iota"],
+        mirrors=False,
+        seed=1,
+        dlogz=1e9,
+        max_iter=1,
+        dtype=dtype,
+        double_density=single_precision,
+        log=None,
+    )
+    return cache_path
