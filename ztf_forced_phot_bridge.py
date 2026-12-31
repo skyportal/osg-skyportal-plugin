@@ -321,7 +321,20 @@ def run_from_skyportal_inputs(payload: dict, resource_id: str = "obj", work_dir=
     out = report(bands, {**refused, **failed}, "ZTF")
     if out["status"] == "success":
         add_programs(out, images)
+        out["message"] += dropped(chosen, images, params["start"], params["end"])
     return out
+
+
+def dropped(chosen: dict, images: list[dict], start: float, end: float) -> str:
+    """Says which filters had more exposures in the dates than were measured."""
+    notes = ""
+    for band, (science, _) in chosen.items():
+        first = science[0][0][0]
+        same = [i for i in images if all(i[key] == first[key] for key in ("filter", "place"))]
+        held = sum(start <= i["mjd"] <= end for i in same)
+        if held > len(science):
+            notes += f"; only the newest {len(science)} of {held} exposures in {band}"
+    return notes
 
 
 def add_programs(out: dict, images: list[dict]) -> None:

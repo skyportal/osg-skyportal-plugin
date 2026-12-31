@@ -127,6 +127,13 @@ def test_one_field_and_quadrant_is_measured_the_best_covered_one():
     assert (mjds(templates[0][0]), refused) == ([58000.0], {})
 
 
+def test_exposures_beyond_the_most_allowed_are_told():
+    images = [image(mjd) for mjd in (58000.0, 61300.0, 61301.0, 61302.0)]
+    for most, note in ((2, "; only the newest 2 of 3 exposures in ztfr"), (3, "")):
+        chosen, _ = fp.select_images(images, {}, 61299.0, 61400.0, most)
+        assert fp.dropped(chosen, images, 61299.0, 61400.0) == note
+
+
 def test_a_filter_without_an_earlier_image_is_refused_with_the_reason():
     images = [image(61300.0), image(58000.0, "zg"), image(61300.0, "zg")]
     chosen, refused = fp.select_images(images, {}, 61250.0, 61400.0, 9)
