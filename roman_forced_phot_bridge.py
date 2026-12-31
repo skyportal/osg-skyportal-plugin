@@ -408,6 +408,10 @@ def photometry_point(point: dict, band: str) -> dict:
         "flux": point["flux"],
         "fluxerr": point["error"],
         "zp": NJY_ZP,
+        # What the templates show at the position, the host included; none under bad pixels.
+        "ref_flux": point.get("reference"),
+        "ref_fluxerr": point.get("reference_error"),
+        "ref_zp": NJY_ZP,
         "obs_id": label(point["image"]),
         # Without enough shared stars the zero point is the image's own, unchecked.
         "zp_stars": point["stars"],

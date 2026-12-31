@@ -188,7 +188,9 @@ is too faint use the position from the filter that shows it best.
 
 `results.photometry` holds one point per exposure: `mjd`, `filter`, `flux` and `fluxerr` in
 nJy (`zp` 31.4), the image and templates used, and how far (`zp_offset`, mag) its zero point is
-from the other images' by `zp_stars` shared stars; with 0 stars it was not checked. Exposures
+from the other images' by `zp_stars` shared stars; with 0 stars it was not checked. `ref_flux` is
+the flux at the same place in those templates: for an AGN or a variable star, `ref_flux` + `flux`
+is its brightness, with any light of the host under it. It is null under bad pixels. Exposures
 left out, and why, are listed per filter in `results.bands`. SkyPortal's Roman follow-up API (`ROMANAPI`) starts this service
 and saves the points. A request runs for about 2 minutes in one filter and 7 in every filter, but
 it can wait hours for a slot, so register the service with a `--timeout` of a day.

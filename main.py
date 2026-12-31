@@ -367,7 +367,7 @@ WRAPPER_DEFAULT_IMAGE = {
     # mirror of ghcr.io/skyportal/roman-slitless:latest; docker:// is the fallback.
     "roman_slitless": "/cvmfs/singularity.opensciencegrid.org/skyportal/roman-slitless:latest",
     # roman-phot (Roman difference imaging and forced photometry), published by boom-astro/skydiff.
-    "roman_forced_phot": "docker://ghcr.io/boom-astro/skydiff:sha-79d3f2e",
+    "roman_forced_phot": "docker://ghcr.io/boom-astro/skydiff:sha-5621504",
     "ztf_forced_phot": "docker://ghcr.io/boom-astro/skydiff:sha-79d3f2e",
 }
 

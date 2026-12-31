@@ -314,6 +314,7 @@ def answer(points=(), left_out=(), offset=None):
 
 def point(name, templates, **kw):
     base = {"image": name, "band": "F146", "mjd": 61350.0, "flux": 100.0, "error": 5.0}
+    base |= {"reference": 3000.0, "reference_error": 30.0}
     return {**base, "zero_point": -0.01234, "stars": 12, "templates": templates, **kw}
 
 
@@ -360,6 +361,9 @@ def test_the_images_are_handed_over_one_by_one_and_the_answer_is_kept(tmp_path, 
                 "flux": 100.0,
                 "fluxerr": 5.0,
                 "zp": 31.4,
+                "ref_flux": 3000.0,
+                "ref_fluxerr": 30.0,
+                "ref_zp": 31.4,
                 "obs_id": EXPOSURE["obs_id"],
                 "zp_stars": 12,
                 "zp_offset": -0.012,
