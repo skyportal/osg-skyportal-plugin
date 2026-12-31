@@ -254,7 +254,7 @@ _KEEPALIVE_CHECK_S = 3600
 
 
 def ensure_keepalive(cfg: dict) -> None:
-    """Park a placeholder job on the AP, held, so the credmon keeps the SciToken
+    """Park a placeholder job on each AP, held, so the credmon keeps the SciToken
     fresh for remote submission (OSG workaround, support ticket).
 
     Once it is older than ``_KEEPALIVE_RENEW_S``, a new one is queued before the
@@ -264,7 +264,16 @@ def ensure_keepalive(cfg: dict) -> None:
     """
     if not cfg["htcondor"].get("keepalive", False):
         return
-    schedd = get_schedd(cfg)
+    igwn = cfg.get("igwn") or {}
+    for ap in [None, igwn] if igwn.get("wrappers") else [None]:
+        try:
+            _renew_keepalive(cfg, ap)
+        except Exception as e:  # noqa: BLE001
+            log(f"keepalive check failed on {(ap or cfg['htcondor']).get('schedd')}: {e!r}")
+
+
+def _renew_keepalive(cfg: dict, ap: dict | None) -> None:
+    schedd = get_schedd(cfg, ap=ap)
     existing = list(
         schedd.query(
             constraint="SkyPortalKeepalive == true",
@@ -1364,7 +1373,9 @@ _SP_AD_PROJECTION = [
 ]
 
 
-def _adopt_ad(ad: dict, from_history: bool = False, spooled: bool = False) -> None:
+def _adopt_ad(
+    ad: dict, from_history: bool = False, spooled: bool = False, ap: dict | None = None
+) -> None:
     """Reconstruct a JobRecord from one schedd/history ClassAd, if we don't already have it."""
     cid = int(ad["ClusterId"])
     pid = int(ad.get("ProcId", 0))
@@ -1384,6 +1395,7 @@ def _adopt_ad(ad: dict, from_history: bool = False, spooled: bool = False) -> No
         # finishes after a restart never has its output sandbox pulled back, so
         # its callback posts empty. Carry the config's setting through.
         spooled=spooled,
+        ap=ap,
     )
     if from_history:
         rec.status = CONDOR_STATUS.get(int(ad["JobStatus"]), "completed")
@@ -1467,6 +1479,14 @@ def rehydrate_jobs(cfg: dict, history_hours: float = 24.0) -> int:
                 _adopt_ad(ad, from_history=True, spooled=spooled)
     except Exception as e:  # noqa: BLE001 — history is best-effort
         log(f"rehydrate: history sweep failed: {e!r}")
+    igwn = cfg.get("igwn") or {}
+    if igwn.get("wrappers"):
+        # No history sweep: it takes 45 s there, and spooled jobs stay queued once done.
+        for ad in get_schedd(cfg, ap=igwn).query(
+            constraint=constraint, projection=_SP_AD_PROJECTION
+        ):
+            if _is_own_job(ad, cfg):
+                _adopt_ad(ad, spooled=spooled, ap=igwn)
     adopted = len(JOBS) - before
     log(f"rehydrated {adopted} job(s) from schedd")
     return adopted
