@@ -7,6 +7,8 @@ position. Cutouts are downloaded, not whole quadrants.
 IRSA lists only released images without a login. With one, the plugin host logs in and the
 worker gets the session cookies, never the password. The host has no forced-phot, so it only
 logs in and selects images.
+
+With stack_days, the fluxes are averaged in windows of that length.
 """
 
 from __future__ import annotations
@@ -17,13 +19,14 @@ import gzip
 import json
 import os
 import random
+import statistics
 import threading
 import time
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
-from roman_forced_phot_bridge import edge_distance, measure_bands, parse_dates, report
+from roman_forced_phot_bridge import NJY_ZP, edge_distance, measure_bands, parse_dates, report
 from roman_slitless_bridge import _list, _number, source_position
 
 IRSA = "https://irsa.ipac.caltech.edu"
@@ -45,6 +48,9 @@ EDGE_MARGIN_DEG = 1 / 60
 # Images from the days before the first one measured may already hold the source.
 TEMPLATE_GAP_DAYS = 30
 TEMPLATES = 5
+# Exposures from before the requested ones, which give the zero level and the errors of stacks.
+BASELINE = 60
+LEAST_BASELINE = 10
 NO_IMAGES = (
     "No released ZTF image covers this position in the requested dates "
     "(public images are released after about two months)"
@@ -106,11 +112,14 @@ def log_in(username: str, password: str, timeout: float = 8.0) -> dict:
 def parse_params(payload: dict) -> dict:
     params = payload.get("analysis_parameters") or {}
     asked = [f.lower().removeprefix("ztf") for f in _list(params.get("filters"))]
-    most = _number(params.get("max_images"), DEFAULT_MAX_IMAGES, int)
+    images = _number(params.get("max_images"), DEFAULT_MAX_IMAGES, int)
+    stack_days = max(0.0, _number(params.get("stack_days"), 0.0, float))
+    most = MOST_IMAGES - BASELINE if stack_days else MOST_IMAGES
     return {
         **parse_dates(params),
         "filters": [f for f in FILTERS if not asked or f[1] in asked],
-        "max_images": min(MOST_IMAGES, max(1, most)),
+        "max_images": min(most, max(1, images)),
+        "stack_days": stack_days,
     }
 
 
@@ -238,6 +247,114 @@ def select_images(
     return chosen, {band: why for band, why in refused.items() if band not in chosen}
 
 
+def same_place(images: list[dict], science: list[tuple]) -> list[dict]:
+    """The images of the same filter, field and quadrant as the exposures to measure."""
+    first = science[0][0][0]
+    return [i for i in images if all(i[key] == first[key] for key in ("filter", "place"))]
+
+
+def add_baseline(chosen: dict, images: list[dict]) -> set[str]:
+    """Add the newest exposures from before each band's requested ones, without its templates."""
+    added = set()
+    for band, (science, templates) in chosen.items():
+        before = science[0][0][0]["mjd"] - TEMPLATE_GAP_DAYS
+        subtracted = {i["obs_id"] for images_, _ in templates for i in images_}
+        earlier = [
+            i
+            for i in same_place(images, science)
+            if i["mjd"] < before and i["obs_id"] not in subtracted
+        ][-BASELINE:]
+        added.update(i["obs_id"] for i in earlier)
+        chosen[band] = [([i], []) for i in earlier] + science, templates
+    return added
+
+
+# --- Stacks ------------------------------------------------------------------------------------
+
+
+def average(points: list[dict]) -> tuple[float, float, list[dict]]:
+    """The weighted mean flux, its error, and the points in it.
+
+    A point that disagrees with the median is left out, unless the source itself changes.
+    """
+    middle = statistics.median(p["flux"] for p in points)
+    if len(points) > 2:
+        margin = 0.3 * abs(middle)
+        points = [
+            p for p in points if abs(p["flux"] - middle) < 4 * p["fluxerr"] + margin
+        ] or points
+    weights = [p["fluxerr"] ** -2 for p in points]
+    flux = sum(w * p["flux"] for w, p in zip(weights, points)) / sum(weights)
+    return flux, sum(weights) ** -0.5, points
+
+
+def windows(points: list[dict], days: float) -> list[list[dict]]:
+    """Points in time order, a new window starting `days` after the first point of the last."""
+    out: list[list[dict]] = []
+    for point in sorted(points, key=lambda p: p["mjd"]):
+        if out and point["mjd"] - out[-1][0]["mjd"] < days:
+            out[-1].append(point)
+        else:
+            out.append([point])
+    return out
+
+
+def stack(points: list[dict], baseline: list[dict], days: float) -> tuple[list[dict], dict | None]:
+    """The mean flux of each window less that of the baseline, and the baseline.
+
+    All fluxes share the errors of the image subtracted, which only the baseline shows. Its
+    scatter also corrects the errors, if they are too small.
+    """
+    zero, zero_error, scale, level = 0.0, 0.0, 1.0, None
+    if len(baseline) >= LEAST_BASELINE:
+        zero, zero_error, used = average(baseline)
+        chi2 = sum(((p["flux"] - zero) / p["fluxerr"]) ** 2 for p in used)
+        scale = max(1.0, (chi2 / (len(used) - 1)) ** 0.5)
+        level = {
+            "exposures": len(used),
+            "flux": zero,
+            "fluxerr": zero_error * scale,
+            "error_scale": scale,
+        }
+    stacks = []
+    for window in windows(points, days):
+        flux, error, used = average(window)
+        weights = [p["fluxerr"] ** -2 for p in used]
+        stacks.append(
+            {
+                "mjd": sum(w * p["mjd"] for w, p in zip(weights, used)) / sum(weights),
+                "filter": used[0]["filter"],
+                "flux": flux - zero,
+                "fluxerr": scale * (error**2 + zero_error**2) ** 0.5,
+                "zp": NJY_ZP,
+                "exposures": len(used),
+                "first_mjd": used[0]["mjd"],
+                "last_mjd": used[-1]["mjd"],
+                "baseline_exposures": level["exposures"] if level else 0,
+                "templates": used[0]["templates"],
+                "programid": max(p["programid"] for p in used),
+                "released": all(p["released"] for p in used),
+            }
+        )
+    return stacks, level
+
+
+def stack_bands(bands: dict, baseline: set[str], days: float) -> str:
+    """Replace the points of each band by stacks. Returns a note for the message."""
+    exposures, unchecked = 0, []
+    for band, result in bands.items():
+        points = [p for p in result["photometry"] if p["obs_id"] not in baseline]
+        before = [p for p in result["photometry"] if p["obs_id"] in baseline]
+        result["photometry"], result["baseline"] = stack(points, before, days)
+        exposures += sum(p["exposures"] for p in result["photometry"])
+        if points and result["baseline"] is None:
+            unchecked.append(band)
+    note = f"; stacks of up to {days:g} days, from {exposures} exposure(s)"
+    if unchecked:
+        note += f"; too few earlier images to check the zero level in {', '.join(unchecked)}"
+    return note
+
+
 def insufficient_data_reason(
     payload: dict, cookies: dict | None = None, timeout: float = 10.0
 ) -> str | None:
@@ -315,13 +432,18 @@ def run_from_skyportal_inputs(payload: dict, resource_id: str = "obj", work_dir=
         why = "; ".join(f"{band}: {reason}" for band, reason in refused.items()) or NO_IMAGES
         return {"status": "failure", "message": why}
 
+    days = params["stack_days"]
+    note = dropped(chosen, images, params["start"], params["end"])
+    baseline = add_baseline(chosen, images) if days else set()
     cores = int(os.environ.get("OSG_NUM_CPUS", "1"))
     fetch = functools.partial(download, cookies=cookies)
     bands, failed = measure_bands(ra, dec, chosen, work, cores, fetch)
+    add_programs(bands, images)
+    if days:
+        note = stack_bands(bands, baseline, days) + note
     out = report(bands, {**refused, **failed}, "ZTF")
     if out["status"] == "success":
-        add_programs(out, images)
-        out["message"] += dropped(chosen, images, params["start"], params["end"])
+        out["message"] += tell_unreleased(out["results"]) + note
     return out
 
 
@@ -329,24 +451,29 @@ def dropped(chosen: dict, images: list[dict], start: float, end: float) -> str:
     """Says which filters had more exposures in the dates than were measured."""
     notes = ""
     for band, (science, _) in chosen.items():
-        first = science[0][0][0]
-        same = [i for i in images if all(i[key] == first[key] for key in ("filter", "place"))]
-        held = sum(start <= i["mjd"] <= end for i in same)
+        held = sum(start <= i["mjd"] <= end for i in same_place(images, science))
         if held > len(science):
             notes += f"; only the newest {len(science)} of {held} exposures in {band}"
     return notes
 
 
-def add_programs(out: dict, images: list[dict]) -> None:
+def add_programs(bands: dict, images: list[dict]) -> None:
     """Mark each point with its image's program and whether that image is released."""
     by_name = {image["obs_id"]: image for image in images}
+    for result in bands.values():
+        for point in result["photometry"]:
+            image = by_name[point["obs_id"]]
+            point.update(programid=image["program"], released=image["released"])
+
+
+def tell_unreleased(results: dict) -> str:
+    """Count the points from images that are not released. Returns a note for the message."""
     counts = defaultdict(int)
-    for point in out["results"]["photometry"]:
-        image = by_name[point["obs_id"]]
-        point.update(programid=image["program"], released=image["released"])
-        if not image["released"]:
-            counts[PROGRAMS[image["program"]]] += 1
-    out["results"]["not_released"] = dict(counts)
-    if counts:
-        told = " and ".join(f"{n} from {name} images" for name, n in counts.items())
-        out["message"] += f"; {told} that are not public"
+    for point in results["photometry"]:
+        if not point["released"]:
+            counts[PROGRAMS[point["programid"]]] += 1
+    results["not_released"] = dict(counts)
+    if not counts:
+        return ""
+    told = " and ".join(f"{n} from {name} images" for name, n in counts.items())
+    return f"; {told} that are not public"

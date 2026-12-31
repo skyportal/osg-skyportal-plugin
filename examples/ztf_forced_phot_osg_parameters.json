@@ -18,8 +18,14 @@
   "max_images": {
     "type": "number",
     "title": "Most images per filter",
-    "description": "The newest images are kept, at most 300.",
+    "description": "The newest images are kept, at most 300, or 240 with stacks.",
     "default": 100
+  },
+  "stack_days": {
+    "type": "number",
+    "title": "Days to stack",
+    "description": "Average the images in windows of this many days. 0 gives every image.",
+    "default": 0
   },
   "request_cpus": {"type": "number", "default": 3},
   "request_memory": {"type": "number", "default": 4096},

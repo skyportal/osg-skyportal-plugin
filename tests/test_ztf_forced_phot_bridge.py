@@ -134,6 +134,80 @@ def test_exposures_beyond_the_most_allowed_are_told():
         assert fp.dropped(chosen, images, 61299.0, 61400.0) == note
 
 
+def test_stacks_get_a_baseline_from_before_the_source_without_the_templates():
+    images = [image(58000.0 + k, depth=20 + k / 100) for k in range(80)]
+    images += [image(61280.0), image(61300.0), image(61301.0)]
+    chosen, _ = fp.select_images(images, {}, 61299.0, 61400.0, 9)
+    templates = mjds(chosen["ztfr"][1][0][0])
+    added = fp.add_baseline(chosen, images)
+    science = [first[0]["mjd"] for first, _ in chosen["ztfr"][0]]
+    assert science[-2:] == [61300.0, 61301.0]
+    assert len(added) == len(science) - 2 == fp.BASELINE
+    # not the exposure from the days before, which may hold the source
+    assert max(science[:-2]) < 58080 and not set(templates) & set(science)
+
+
+def test_a_stacked_request_leaves_room_for_the_baseline():
+    def most(**params):
+        return fp.parse_params({"analysis_parameters": params})["max_images"]
+
+    assert most(max_images=300) == fp.MOST_IMAGES
+    assert most(max_images=300, stack_days=7) == fp.MOST_IMAGES - fp.BASELINE
+
+
+def point(mjd, flux, error=10.0, program=1, released=True):
+    return {
+        "mjd": mjd,
+        "filter": "ztfr",
+        "flux": flux,
+        "fluxerr": error,
+        "obs_id": f"{mjd}",
+        "templates": ["ref"],
+        "programid": program,
+        "released": released,
+    }
+
+
+def test_a_stack_is_the_mean_of_its_window_less_that_of_the_baseline():
+    baseline = [point(58000.0 + k, 50 + 10 * (-1) ** k) for k in range(20)]
+    points = [point(61300.0 + k, 150.0) for k in (0, 1, 6, 7)]
+    points[2].update(programid=2, released=False)
+    (first, second), level = fp.stack(points, baseline, 7)
+    assert (first["exposures"], second["exposures"]) == (3, 1)
+    assert first["mjd"] == pytest.approx(61302.333, abs=1e-3)
+    assert (first["first_mjd"], first["last_mjd"]) == (61300.0, 61306.0)
+    assert first["flux"] == pytest.approx(100.0)
+    assert level["flux"] == pytest.approx(50.0)
+    assert first["fluxerr"] == pytest.approx(
+        level["error_scale"] * (100 / 3 + 100 / 20) ** 0.5, 1e-3
+    )
+    assert (first["programid"], first["released"]) == (2, False)
+    assert (second["programid"], second["released"]) == (1, True)
+
+
+def test_the_scatter_of_the_baseline_widens_errors_that_are_too_small():
+    baseline = [point(58000.0 + k, 30 * (-1) ** k) for k in range(20)]
+    _, level = fp.stack([point(61300.0, 0.0)], baseline, 7)
+    assert level["error_scale"] == pytest.approx(3 * (20 / 19) ** 0.5, abs=1e-3)
+
+
+def test_a_stack_leaves_out_an_outlier_but_not_a_source_that_changes():
+    steady = [point(61300.0 + k, 100.0) for k in range(5)] + [point(61305.0, 900.0)]
+    assert fp.average(steady)[0] == pytest.approx(100.0)
+    rising = [point(61300.0 + k, 1000.0 + 100 * k) for k in range(5)]
+    assert len(fp.average(rising)[2]) == 5
+
+
+def test_too_few_earlier_images_are_told_and_not_subtracted():
+    points = [point(61300.0, 100.0), point(58000.0, 40.0)]
+    bands = {"ztfr": {"photometry": points}}
+    note = fp.stack_bands(bands, {"58000.0"}, 7)
+    assert "too few earlier images to check the zero level in ztfr" in note
+    assert "from 1 exposure(s)" in note
+    (stacked,) = bands["ztfr"]["photometry"]
+    assert (stacked["flux"], stacked["baseline_exposures"]) == (100.0, 0)
+
+
 def test_a_filter_without_an_earlier_image_is_refused_with_the_reason():
     images = [image(61300.0), image(58000.0, "zg"), image(61300.0, "zg")]
     chosen, refused = fp.select_images(images, {}, 61250.0, 61400.0, 9)
@@ -204,12 +278,12 @@ def forced_phot(monkeypatch, tmp_path):
     monkeypatch.setattr("roman_forced_phot_bridge.PROGRAM", str(program))
 
 
-def run(tmp_path, session=None):
+def run(tmp_path, session=None, **params):
     if session:
         (tmp_path / fp.SESSION_FILE).write_text(json.dumps(session))
     payload = {
         "obj": {"ra": 10.0, "dec": 20.0},
-        "analysis_parameters": {"start_date": "2026-09-01", "filters": "r"},
+        "analysis_parameters": {"start_date": "2026-09-01", "filters": "r", **params},
     }
     return fp.run_from_skyportal_inputs(payload, work_dir=tmp_path)
 
@@ -233,6 +307,15 @@ def test_partnership_points_are_marked_and_the_session_is_not_kept(irsa, forced_
     assert out["message"].endswith("; 1 from partnership images that are not public")
     assert not (tmp_path / fp.SESSION_FILE).exists()
     assert irsa.session not in json.dumps(out) + "".join(irsa.paths)
+
+
+def test_a_stacked_request_gives_stacks_and_no_single_exposures(irsa, forced_phot, tmp_path):
+    irsa.exposures = [irsa.exposure(58350.0 + k) for k in range(8)]
+    irsa.exposures += [irsa.exposure(61300.0), irsa.exposure(61301.0)]
+    out = run(tmp_path, stack_days=7)
+    (stacked,) = out["results"]["photometry"]
+    assert "obs_id" not in stacked and stacked["exposures"] == 1
+    assert "; stacks of up to 7 days, from 1 exposure(s)" in out["message"]
 
 
 def test_a_session_that_no_longer_works_does_not_turn_into_a_public_result(
