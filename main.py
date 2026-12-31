@@ -286,19 +286,19 @@ def _renew_keepalive(cfg: dict, ap: dict | None) -> None:
     htcondor = _htcondor()
     # /bin/true, held on submit: it never runs, it just keeps a job in the queue
     # referencing the scitokens credential so the credmon keeps refreshing it.
-    sub = htcondor.Submit(
-        {
-            "executable": "/bin/true",
-            "transfer_executable": "False",
-            "hold": "true",
-            "+SkyPortalKeepalive": "true",
-            "requirements": '(Arch == "X86_64") && (OpSys == "LINUX")',
-            "request_cpus": "1",
-            "request_memory": "16MB",
-            "request_disk": "16MB",
-            "+ProjectName": f'"{cfg["htcondor"]["project_name"]}"',
-        }
-    )
+    submit_desc = {
+        "executable": "/bin/true",
+        "transfer_executable": "False",
+        "hold": "true",
+        "+SkyPortalKeepalive": "true",
+        "requirements": '(Arch == "X86_64") && (OpSys == "LINUX")',
+        "request_cpus": "1",
+        "request_memory": "16MB",
+        "request_disk": "16MB",
+        "+ProjectName": f'"{cfg["htcondor"]["project_name"]}"',
+    }
+    _apply_igwn_ap(submit_desc, {}, {**cfg["defaults"], **(ap or {})})
+    sub = htcondor.Submit(submit_desc)
     cluster = _commit_submit(schedd, sub, spool=False)
     log(f"submitted held keepalive job (cluster {cluster})")
     if not existing:
