@@ -342,7 +342,13 @@ def test_wrapper_bundles_plots_results_and_annotations(tmp_path):
 
 
 def test_wrapper_points_caches_at_the_sandbox(tmp_path, monkeypatch):
-    for name in ("ROMAN_SLITLESS_CACHE", "MPLCONFIGDIR", "CRDS_PATH", "OMP_NUM_THREADS"):
+    for name in (
+        "ROMAN_SLITLESS_CACHE",
+        "MPLCONFIGDIR",
+        "CRDS_PATH",
+        "OMP_NUM_THREADS",
+        "RAYON_NUM_THREADS",
+    ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("OSG_NUM_CPUS", "2")
     monkeypatch.setenv("XDG_CACHE_HOME", "/keep/me")
@@ -353,6 +359,7 @@ def test_wrapper_points_caches_at_the_sandbox(tmp_path, monkeypatch):
     assert os.environ["ROMAN_SLITLESS_CACHE"] == str(tmp_path / "roman_slitless_cache")
     assert os.environ["XDG_CACHE_HOME"] == "/keep/me"
     assert os.environ["OMP_NUM_THREADS"] == "2"
+    assert os.environ["RAYON_NUM_THREADS"] == "2"
     assert "CRDS_PATH" not in os.environ
     monkeypatch.setattr(rw, "IMAGE_CRDS_PATH", str(tmp_path))
     rw.runtime_env(tmp_path)

@@ -169,7 +169,7 @@ multiprocessing, so `request_cpus: 1`; the stock `request_memory: 2048` and
 
 ## roman-phot image (built in the skydiff repo)
 
-The Roman forced photometry runs `roman-phot`, a program from
+The Roman and ZTF forced photometry run `roman-phot`, a program from
 [boom-astro/skydiff](https://github.com/boom-astro/skydiff/tree/main/phot). That repo publishes
 `ghcr.io/boom-astro/skydiff` on every merge, with astropy and requests for the bridge, and tags
 it `sha-<commit>`. To use a newer version, change the tag in `WRAPPER_DEFAULT_IMAGE`.
