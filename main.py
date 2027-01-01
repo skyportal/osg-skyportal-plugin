@@ -396,10 +396,10 @@ WRAPPER_DEFAULT_RESOURCES = {
         "max_runtime_seconds": 14400,
         "cpu_requirements": '(Microarch >= "x86_64-v3")',
     },
-    # A filter runs on each core, in up to 1.2 GB of memory for the most images allowed.
+    # A filter runs on each core, in up to 1.5 GB of memory for the most images allowed.
     "ztf_forced_phot": {
         "request_cpus": 3,
-        "request_memory": 4096,
+        "request_memory": 6144,
         "request_disk": 2048,
         "max_runtime_seconds": 14400,
         "cpu_requirements": '(Microarch >= "x86_64-v3")',
