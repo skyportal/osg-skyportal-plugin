@@ -96,6 +96,8 @@ class JobRecord:
     # Products staged to OSDF for this job's inputs, removed once it is over.
     osdf_staged: list[str] = field(default_factory=list)
     osdf_cleanup_attempts: int = 0
+    # The archive session shipped with this job, kept out of `inputs`.
+    session_file: str | None = None
     spooled: bool = False
     inputs: dict[str, Any] = field(default_factory=dict)
     # The AP this job was submitted to (IGWN AP for GW searches); None = default
@@ -254,7 +256,7 @@ _KEEPALIVE_CHECK_S = 3600
 
 
 def ensure_keepalive(cfg: dict) -> None:
-    """Park a placeholder job on the AP, held, so the credmon keeps the SciToken
+    """Park a placeholder job on each AP, held, so the credmon keeps the SciToken
     fresh for remote submission (OSG workaround, support ticket).
 
     Once it is older than ``_KEEPALIVE_RENEW_S``, a new one is queued before the
@@ -264,7 +266,16 @@ def ensure_keepalive(cfg: dict) -> None:
     """
     if not cfg["htcondor"].get("keepalive", False):
         return
-    schedd = get_schedd(cfg)
+    igwn = cfg.get("igwn") or {}
+    for ap in [None, igwn] if igwn.get("wrappers") else [None]:
+        try:
+            _renew_keepalive(cfg, ap)
+        except Exception as e:  # noqa: BLE001
+            log(f"keepalive check failed on {(ap or cfg['htcondor']).get('schedd')}: {e!r}")
+
+
+def _renew_keepalive(cfg: dict, ap: dict | None) -> None:
+    schedd = get_schedd(cfg, ap=ap)
     existing = list(
         schedd.query(
             constraint="SkyPortalKeepalive == true",
@@ -277,19 +288,19 @@ def ensure_keepalive(cfg: dict) -> None:
     htcondor = _htcondor()
     # /bin/true, held on submit: it never runs, it just keeps a job in the queue
     # referencing the scitokens credential so the credmon keeps refreshing it.
-    sub = htcondor.Submit(
-        {
-            "executable": "/bin/true",
-            "transfer_executable": "False",
-            "hold": "true",
-            "+SkyPortalKeepalive": "true",
-            "requirements": '(Arch == "X86_64") && (OpSys == "LINUX")',
-            "request_cpus": "1",
-            "request_memory": "16MB",
-            "request_disk": "16MB",
-            "+ProjectName": f'"{cfg["htcondor"]["project_name"]}"',
-        }
-    )
+    submit_desc = {
+        "executable": "/bin/true",
+        "transfer_executable": "False",
+        "hold": "true",
+        "+SkyPortalKeepalive": "true",
+        "requirements": '(Arch == "X86_64") && (OpSys == "LINUX")',
+        "request_cpus": "1",
+        "request_memory": "16MB",
+        "request_disk": "16MB",
+        "+ProjectName": f'"{cfg["htcondor"]["project_name"]}"',
+    }
+    _apply_igwn_ap(submit_desc, {}, {**cfg["defaults"], **(ap or {})})
+    sub = htcondor.Submit(submit_desc)
     cluster = _commit_submit(schedd, sub, spool=False)
     log(f"submitted held keepalive job (cluster {cluster})")
     if not existing:
@@ -355,8 +366,9 @@ WRAPPER_DEFAULT_IMAGE = {
     # roman-slitless (Roman WFI prism/grism extraction, CRDS tables baked in): CVMFS
     # mirror of ghcr.io/skyportal/roman-slitless:latest; docker:// is the fallback.
     "roman_slitless": "/cvmfs/singularity.opensciencegrid.org/skyportal/roman-slitless:latest",
-    # roman-phot (Roman difference imaging and forced photometry), published by boom-astro/sfft-rs.
-    "roman_forced_phot": "docker://ghcr.io/boom-astro/sfft-rs:sha-84c5514",
+    # roman-phot (Roman difference imaging and forced photometry), published by boom-astro/skydiff.
+    "roman_forced_phot": "docker://ghcr.io/boom-astro/skydiff:sha-5621504",
+    "ztf_forced_phot": "docker://ghcr.io/boom-astro/skydiff:sha-79d3f2e",
 }
 
 # The GW searches pull whole .gwf frame files (O4 hoft frames are ~1.5 GB each,
@@ -374,12 +386,21 @@ WRAPPER_DEFAULT_RESOURCES = {
     "survey_sim": {"request_cpus": 2, "request_memory": 4096, "request_disk": 2048},
     # Up to max_frames full-width cutouts (60-90 MB each) are held in memory at once.
     "roman_slitless": {"request_cpus": 2, "request_memory": 4096},
-    # Each image takes 10 MB of memory once read, and 200 MB of disk until then.
+    # A filter runs on each core. It takes 400 MB of memory, and up to 1.2 GB of disk for
+    # the images that are downloaded ahead.
     # The image dies of illegal instructions on old CPUs, even if the config allows them.
     "roman_forced_phot": {
-        "request_cpus": 1,
-        "request_memory": 2048,
-        "request_disk": 4096,
+        "request_cpus": 4,
+        "request_memory": 4096,
+        "request_disk": 6144,
+        "max_runtime_seconds": 14400,
+        "cpu_requirements": '(Microarch >= "x86_64-v3")',
+    },
+    # A filter runs on each core, in up to 1.5 GB of memory for the most images allowed.
+    "ztf_forced_phot": {
+        "request_cpus": 3,
+        "request_memory": 6144,
+        "request_disk": 2048,
         "max_runtime_seconds": 14400,
         "cpu_requirements": '(Microarch >= "x86_64-v3")',
     },
@@ -411,6 +432,16 @@ WRAPPER_FILES = {
     "roman_forced_phot": (
         "roman_forced_phot_wrapper.py",
         ["roman_forced_phot_bridge.py", "roman_slitless_bridge.py", "roman_slitless_wrapper.py"],
+    ),
+    "ztf_forced_phot": (
+        "ztf_forced_phot_wrapper.py",
+        [
+            "ztf_forced_phot_bridge.py",
+            "roman_forced_phot_wrapper.py",
+            "roman_forced_phot_bridge.py",
+            "roman_slitless_bridge.py",
+            "roman_slitless_wrapper.py",
+        ],
     ),
 }
 _FIESTA_FILES = ("fiesta_wrapper.py", ["fiesta_bridge.py", "redback_bridge.py"])
@@ -477,6 +508,7 @@ def _stage_wrapper_job(
         "survey_sim",
         "roman_slitless",
         "roman_forced_phot",
+        "ztf_forced_phot",
     ) or params.get("use_wrapper", cfg.get("defaults", {}).get("use_wrapper", False))
     if not use_wrapper:
         return {}, None, []
@@ -620,6 +652,7 @@ def _stage_wrapper_job(
         "survey_sim",
         "roman_slitless",
         "roman_forced_phot",
+        "ztf_forced_phot",
     )
     if wrapper not in non_jax and jax_cache_dir:
         cache_path = Path(jax_cache_dir).resolve()
@@ -703,6 +736,12 @@ def _apply_gpu_and_image(submit_desc: dict, params: dict, defaults: dict) -> Non
         require = params.get("require_gpus", defaults.get("require_gpus", ""))
         if require:
             submit_desc["require_gpus"] = require
+    else:
+        # Not for GPU jobs: too few machines fit them.
+        submit_desc["job_machine_attrs"] = "Machine"
+        submit_desc["job_machine_attrs_history_length"] = "4"
+        for i in (1, 2, 3):
+            submit_desc["requirements"] += f" && (TARGET.Machine =!= MY.MachineAttrMachine{i})"
 
 
 def _apply_igwn_ap(submit_desc: dict, params: dict, defaults: dict) -> None:
@@ -727,6 +766,32 @@ def _apply_igwn_ap(submit_desc: dict, params: dict, defaults: dict) -> None:
         submit_desc["+POOLS"] = f'"{pools}"'
 
 
+def _write_session(cfg: dict, cluster_uuid: str, cookies: dict[str, str]) -> str:
+    """Store a session in the job's folder, readable by this user only."""
+    from ztf_forced_phot_bridge import SESSION_FILE
+
+    path = Path(cfg.get("staging_dir", "staging")).resolve() / cluster_uuid / SESSION_FILE
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+        json.dump(cookies, f)
+    return str(path)
+
+
+def _delete_session(schedd, rec: JobRecord) -> None:
+    """Delete the copies of a finished job's session: here, and in the access point's spool, which
+    keeps the files of a completed job for days unless the job leaves its queue."""
+    Path(rec.session_file).unlink(missing_ok=True)
+    rec.session_file = None
+    if rec.spooled and rec.status == "completed":
+        try:
+            schedd.act(
+                _htcondor().JobAction.Remove,
+                f"ClusterId == {rec.cluster_id} && ProcId == {rec.proc_id}",
+                reason="outputs retrieved",
+            )
+        except Exception as e:  # noqa: BLE001 — the result is still reported
+            log(f"could not remove finished job {rec.cluster_id}.{rec.proc_id}: {e!r}")
+
+
 def submit_job(
     cfg: dict,
     analysis_name: str,
@@ -734,6 +799,7 @@ def submit_job(
     callback_url: str | None,
     callback_method: str,
     inputs: dict[str, Any],
+    irsa_session: dict[str, str] | None = None,
 ) -> int:
     """Submit one job. `inputs` may carry `analysis_parameters` and the SkyPortal-staged CSVs."""
     htcondor = _htcondor()
@@ -817,8 +883,19 @@ def submit_job(
     # (nonexistent on the AP → held) and input files never reach the sandbox.
     # Set htcondor.spool=false only when the plugin runs co-located on the AP.
     needs_spool = bool(cfg["htcondor"].get("spool", True))
-    sub = htcondor.Submit(submit_desc)
-    cluster_id = _commit_submit(schedd, sub, spool=needs_spool)
+    session_file = None
+    if irsa_session:
+        session_file = _write_session(cfg, cluster_uuid, irsa_session)
+        submit_desc["transfer_input_files"] += f",{session_file}"
+        submit_desc["+SkyPortalSessionFile"] = f'"{session_file}"'
+    submitted = False
+    try:
+        cluster_id = _commit_submit(schedd, htcondor.Submit(submit_desc), spool=needs_spool)
+        submitted = True
+    finally:
+        # Spooling has copied it; without a spool the job still reads it from here.
+        if session_file and (needs_spool or not submitted):
+            Path(session_file).unlink(missing_ok=True)
 
     # Spooling copies the inputs to the schedd, so staged ALMA products are dead
     # weight once the submit succeeds; left alone they accumulate by the GB.
@@ -838,6 +915,7 @@ def submit_job(
         callback_method=callback_method,
         osdf_output_url=osdf_output_url,
         osdf_staged=osdf_staged,
+        session_file=session_file,
         spooled=needs_spool,
         inputs=inputs,
         ap=igwn_ap,
@@ -1124,6 +1202,13 @@ def _insufficient_data_reason(item: dict) -> str | None:
 
             # The search takes about 10 s, and SkyPortal waits 30 s for the answer.
             return roman_forced_phot_bridge.insufficient_data_reason(inputs, timeout=20)
+        if wrapper == "ztf_forced_phot":
+            import ztf_forced_phot_bridge
+
+            # With up to 8 s for the login, within the 30 s that SkyPortal waits.
+            return ztf_forced_phot_bridge.insufficient_data_reason(
+                inputs, item.get("irsa_session"), timeout=18
+            )
         if wrapper == "flare":
             import flare_bridge
 
@@ -1181,12 +1266,29 @@ def _insufficient_data_reason(item: dict) -> str | None:
     return None
 
 
+def _log_in_to_irsa(cfg: dict, item: dict) -> str | None:
+    """Take the IRSA login out of a request, leaving a session if it is for ZTF images.
+    Returns why IRSA gave none, or None."""
+    import ztf_forced_phot_bridge as bridge
+
+    if not isinstance(item["inputs"], dict):
+        return None
+    login = bridge.take_login(item["inputs"], cfg.get("irsa"))
+    if login and _wrapper_of(item) == "ztf_forced_phot":
+        try:
+            item["irsa_session"] = bridge.log_in(*login)
+        except bridge.LoginError as e:
+            return str(e)
+    return None
+
+
 def _batchable(cfg: dict, wrapper: str) -> bool:
     # GW searches submit to the IGWN AP (per-wrapper routing in submit_job),
     # so they take the direct path, not the shared-signature batch flush.
+    # So do ZTF jobs, whose session only submit_job ships.
     igwn_wrappers = set((cfg.get("igwn") or {}).get("wrappers") or [])
     return (
-        wrapper != "alma"
+        wrapper not in ("alma", "ztf_forced_phot")
         and wrapper not in igwn_wrappers
         and (cfg.get("batch") or {}).get("enabled", False)
         and _BATCH_QUEUE is not None
@@ -1210,6 +1312,7 @@ def _submit_in_background(cfg: dict, item: dict) -> None:
             callback_url=item["callback_url"],
             callback_method=item["callback_method"],
             inputs=item["inputs"],
+            irsa_session=item.get("irsa_session"),
         )
     except Exception as e:  # noqa: BLE001 -- nothing is awaiting this
         log(f"{_wrapper_of(item)} submit failed for {item.get('resource_id')}: {e!r}")
@@ -1373,10 +1476,13 @@ _SP_AD_PROJECTION = [
     "SkyPortalResourceId",
     "SkyPortalOsdfOutput",
     "SkyPortalOsdfStaged",
+    "SkyPortalSessionFile",
 ]
 
 
-def _adopt_ad(ad: dict, from_history: bool = False, spooled: bool = False) -> None:
+def _adopt_ad(
+    ad: dict, from_history: bool = False, spooled: bool = False, ap: dict | None = None
+) -> None:
     """Reconstruct a JobRecord from one schedd/history ClassAd, if we don't already have it."""
     cid = int(ad["ClusterId"])
     pid = int(ad.get("ProcId", 0))
@@ -1392,14 +1498,18 @@ def _adopt_ad(ad: dict, from_history: bool = False, spooled: bool = False) -> No
         submitted_at=float(ad.get("QDate", time.time())),
         osdf_output_url=ad.get("SkyPortalOsdfOutput") or None,
         osdf_staged=(ad.get("SkyPortalOsdfStaged") or "").split(),
+        session_file=ad.get("SkyPortalSessionFile") or None,
         # Spool is deployment-wide, not recorded on the ad; without it a job that
         # finishes after a restart never has its output sandbox pulled back, so
         # its callback posts empty. Carry the config's setting through.
         spooled=spooled,
+        ap=ap,
     )
     if from_history:
         rec.status = CONDOR_STATUS.get(int(ad["JobStatus"]), "completed")
         rec.completed_at = float(ad.get("CompletionDate") or time.time())
+        if rec.session_file:
+            Path(rec.session_file).unlink(missing_ok=True)
     else:
         rec.status = CONDOR_STATUS.get(int(ad["JobStatus"]), "idle")
         rec.hold_reason = ad.get("HoldReason")
@@ -1479,6 +1589,14 @@ def rehydrate_jobs(cfg: dict, history_hours: float = 24.0) -> int:
                 _adopt_ad(ad, from_history=True, spooled=spooled)
     except Exception as e:  # noqa: BLE001 — history is best-effort
         log(f"rehydrate: history sweep failed: {e!r}")
+    igwn = cfg.get("igwn") or {}
+    if igwn.get("wrappers"):
+        # No history sweep: it takes 45 s there, and spooled jobs stay queued once done.
+        for ad in get_schedd(cfg, ap=igwn).query(
+            constraint=constraint, projection=_SP_AD_PROJECTION
+        ):
+            if _is_own_job(ad, cfg):
+                _adopt_ad(ad, spooled=spooled, ap=igwn)
     adopted = len(JOBS) - before
     log(f"rehydrated {adopted} job(s) from schedd")
     return adopted
@@ -1764,6 +1882,8 @@ def _poll_group(cfg: dict, schedd, open_keys: list) -> None:
         # gigabytes are ours, and neither should wait on the other.
         if rec.status in TERMINAL and rec.osdf_staged:
             _cleanup_osdf_inputs(rec, cfg)
+        if rec.status in TERMINAL and rec.session_file:
+            _delete_session(schedd, rec)
 
 
 async def poller_loop(cfg: dict):
@@ -1859,6 +1979,8 @@ class AnalysisHandler(tornado.web.RequestHandler):
                     params.setdefault("wrapper", "roman_slitless")
                 elif "roman_forced_phot" in name:
                     params.setdefault("wrapper", "roman_forced_phot")
+                elif "ztf_forced_phot" in name:
+                    params.setdefault("wrapper", "ztf_forced_phot")
                 elif "redback" in name:
                     # Its own named wrapper (own CVMFS image + GPU resources); the
                     # backend selects the redback bridge inside the shared fiesta wrapper.
@@ -1873,9 +1995,13 @@ class AnalysisHandler(tornado.web.RequestHandler):
             "invalid_after": data.get("invalid_after"),
             "inputs": data["inputs"],
         }
-        reason = await asyncio.get_running_loop().run_in_executor(
-            None, _insufficient_data_reason, item
-        )
+        loop = asyncio.get_running_loop()
+        reason = await loop.run_in_executor(None, _log_in_to_irsa, self.cfg, item)
+        if reason:
+            self.set_status(422)
+            self.write({"error": "irsa_login", "reason": reason})
+            return
+        reason = await loop.run_in_executor(None, _insufficient_data_reason, item)
         if reason:
             self.set_status(422)
             self.write({"error": "insufficient_data", "reason": reason})
@@ -1910,6 +2036,7 @@ class AnalysisHandler(tornado.web.RequestHandler):
             "fleet",
             "flare",
             "survey_sim",
+            "ztf_forced_phot",
         ):
             _dispatch(self.cfg, item)
             self.write({"status": "pending", "queued": True})

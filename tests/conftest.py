@@ -1,10 +1,14 @@
 """Shared test fixtures: a fake `htcondor` module + the standard plugin config."""
 
+import gzip
 import re
 import sys
+import threading
 import time
 import types
 from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -249,3 +253,91 @@ def last_submit_desc() -> dict:
 @pytest.fixture
 def last_itemdata() -> list:
     return _LAST_ITEMDATA
+
+
+# ---- Fake IRSA ------------------------------------------------------------------------------
+
+
+class FakeIrsa:
+    """What the archive holds and was asked. Images of a program other than 1 are not released
+    and are listed and sent only to a logged-in session."""
+
+    username, password = "made-up-name@example.org", "made-up-password"
+    session = "made-up-session"
+    image = b"SIMPLE  = made-up image"
+
+    def __init__(self):
+        self.exposures, self.paths, self.busy, self.redirect = [], [], 0, None
+        self.packed = gzip.compress(self.image)
+
+    @staticmethod
+    def exposure(mjd, code="zr", half=0.2, gid=1):
+        """The list's row for an exposure of (10, 20) that reaches `half` degrees to each side."""
+        row = dict(field=504, rcid=60, ccdid=16, qid=1, filtercode=code, seeing=2.0, maglimit=20.5)
+        row |= dict(filefracday=f"20260903{int(mjd * 10):06d}", obsjd=mjd + 2400000.5, exptime=30.0)
+        row |= dict(ipac_gid=gid, ipac_pub_date="2019-05-08" if gid == 1 else "2999-01-01")
+        for i, (x, y) in enumerate(((1, 1), (-1, 1), (-1, -1), (1, -1)), 1):
+            row |= {f"ra{i}": 10.0 + x * half, f"dec{i}": 20.0 + y * half}
+        return row
+
+    def answer(self, path, cookies):
+        """(status, body, headers) of a GET."""
+        self.paths.append(path)
+        if self.busy:
+            self.busy -= 1
+            return 503, b"busy", {}
+        if self.redirect:
+            return 302, b"", {"Location": self.redirect}
+        address = urlsplit(path)
+        if "/ibe/data/" in address.path:
+            return 200, self.packed, {}
+        logged_in = f"JOSSO_SESSIONID={self.session}" in cookies
+        rows = [e for e in self.exposures if e["ipac_gid"] == 1 or logged_in]
+        if "ipac_gid=2" in parse_qs(address.query)["WHERE"][0]:
+            rows = [e for e in rows if e["ipac_gid"] == 2]
+        if address.path.endswith("/ref"):
+            rows = []
+        names = ["in_row_id", *(rows[0] if rows else [])]
+        lines = [names, *(["1", *row.values()] for row in rows)]
+        return 200, "\n".join(",".join(map(str, line)) for line in lines).encode(), {}
+
+    def log_in(self, form):
+        right = (form["josso_username"], form["josso_password"]) == (
+            [self.username],
+            [self.password],
+        )
+        return 302, b"", {"Set-Cookie": f"JOSSO_SESSIONID={self.session if right else '-'}; Path=/"}
+
+
+@pytest.fixture
+def irsa(monkeypatch) -> Iterator[FakeIrsa]:
+    """An archive on this machine in IRSA's place, whose 503s cost no waiting."""
+    import ztf_forced_phot_bridge
+
+    fake = FakeIrsa()
+
+    class Handler(BaseHTTPRequestHandler):
+        def send(self, status, body, headers):
+            self.send_response(status)
+            for name, value in {**headers, "Content-Length": len(body)}.items():
+                self.send_header(name, str(value))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            self.send(*fake.answer(self.path, self.headers.get("Cookie", "")))
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+            self.send(*fake.log_in(parse_qs(body)))
+
+        def log_message(self, *a):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setattr(ztf_forced_phot_bridge, "IRSA", f"http://127.0.0.1:{server.server_port}")
+    monkeypatch.setattr(ztf_forced_phot_bridge.random, "uniform", lambda a, b: 0)
+    yield fake
+    server.shutdown()
+    server.server_close()

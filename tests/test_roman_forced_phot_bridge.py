@@ -170,6 +170,39 @@ def test_an_image_missing_from_the_bucket_comes_from_mast(monkeypatch, tmp_path)
     assert asked[1].endswith("mast:ROMAN/product/r0104207002001002003_0001_wfi02_f184_cal.asdf")
 
 
+def asdf(tree: str, sizes) -> bytes:
+    """A file of this tree and of blocks of these sizes."""
+    blocks = [b"\xd3BLK\x00\x30" + b"\0" * 8 + n.to_bytes(8, "big") * 3 + bytes(16) for n in sizes]
+    return tree.encode() + b"\n...\n" + b"".join(b + bytes(n) for b, n in zip(blocks, sizes))
+
+
+TREE = "roman:\n" + "".join(
+    f"  {name}: !core/ndarray-1.1.0\n    datatype: x\n    source: {source}\n    shape: [2, 2]\n"
+    for name, source in (("amp33", 0), ("data", 1), ("dq", 3), ("err", 2), ("var", 4))
+)
+
+
+@pytest.mark.parametrize("step", [100_000, 1 << 20])
+def test_an_image_is_saved_up_to_the_last_array_that_is_read(tmp_path, step):
+    whole = asdf(TREE, [300_000] * 5)
+    needed = len(whole) - 300_054
+
+    def parts(of):
+        return (of[i : i + step] for i in range(0, len(of), step))
+
+    fp.save(parts(whole), tmp_path / "image")
+    assert (tmp_path / "image").read_bytes() == whole[:needed]
+    with pytest.raises(OSError, match="cut short"):
+        fp.save(parts(whole[: needed - 1]), tmp_path / "image")
+
+
+@pytest.mark.parametrize("tree", ["nothing known", TREE.replace("  err:", "  error:")])
+def test_an_image_of_another_layout_is_saved_whole(tmp_path, tree):
+    whole = asdf(tree, [300_000] * 5)
+    fp.save([whole[:100_000], whole[100_000:]], tmp_path / "image")
+    assert (tmp_path / "image").read_bytes() == whole
+
+
 def test_a_failed_download_does_not_repeat_the_signed_address(monkeypatch, tmp_path):
     def get(url, **kw):
         answer = requests.Response()
@@ -275,11 +308,13 @@ def answer(points=(), left_out=(), offset=None):
         "left_out": list(left_out),
         "position": [10.0, 60.0] if offset is None else [10.00001, 60.0],
         "offset": offset,
+        "detected": offset is not None,
     }
 
 
 def point(name, templates, **kw):
     base = {"image": name, "band": "F146", "mjd": 61350.0, "flux": 100.0, "error": 5.0}
+    base |= {"reference": 3000.0, "reference_error": 30.0}
     return {**base, "zero_point": -0.01234, "stars": 12, "templates": templates, **kw}
 
 
@@ -326,6 +361,9 @@ def test_the_images_are_handed_over_one_by_one_and_the_answer_is_kept(tmp_path, 
                 "flux": 100.0,
                 "fluxerr": 5.0,
                 "zp": 31.4,
+                "ref_flux": 3000.0,
+                "ref_fluxerr": 30.0,
+                "ref_zp": 31.4,
                 "obs_id": EXPOSURE["obs_id"],
                 "zp_stars": 12,
                 "zp_offset": -0.012,
@@ -413,19 +451,22 @@ def test_one_failed_band_leaves_the_others(monkeypatch, tmp_path):
     assert out["results"]["failed"] == {"F158": "no stars"}
 
 
-def test_a_measured_position_is_used_for_the_next_filter(monkeypatch, tmp_path):
-    images = [image(m, b) for m in (61300.0, 61350.0) for b in ("F129", "F146", "F158")]
+def test_a_filter_where_the_source_is_faint_is_measured_where_the_best_one_shows_it(
+    monkeypatch, tmp_path
+):
+    images = [image(m, b) for m in (61300.0, 61350.0) for b in ("F087", "F129", "F146", "F158")]
     monkeypatch.setattr(fp, "find_images", lambda *a, **k: images)
     asked = []
 
-    def measure(ra, dec, band, *a):
-        asked.append((band, ra))
+    def measure(ra, dec, band, science, choices, work, known, fetch):
+        asked.append((band, ra, known))
+        flux = {"F129": 30.0, "F146": 20.0}.get(band, 2.0)
         return {
-            "photometry": [{"mjd": 61350.0, "filter": band.lower()}],
+            "photometry": [{"filter": band.lower(), "ra": ra, "flux": flux, "fluxerr": 1.0}],
             "left_out": [],
             "templates_from": "2026-09-17",
             "templates_to": "2026-09-24",
-            "position": {"ra": ra + 1e-5, "dec": dec, "measured": band == "F129"},
+            "position": {"ra": ra + flux / 1e6, "dec": dec, "measured": flux > 10},
         }
 
     monkeypatch.setattr(fp, "measure_band", measure)
@@ -433,5 +474,13 @@ def test_a_measured_position_is_used_for_the_next_filter(monkeypatch, tmp_path):
         "obj": {"ra": 10.0, "dec": 20.0},
         "analysis_parameters": {"start_date": "2026-11-01"},
     }
-    fp.run_from_skyportal_inputs(payload, work_dir=tmp_path)
-    assert asked == [("F129", 10.0), ("F146", 10.00001), ("F158", 10.00001)]
+    out = fp.run_from_skyportal_inputs(payload, work_dir=tmp_path)
+    assert sorted(asked[:4]) == [(b, 10.0, False) for b in ("F087", "F129", "F146", "F158")]
+    assert sorted(asked[4:]) == [(b, 10.00003, True) for b in ("F087", "F158")]
+    points = out["results"]["photometry"]
+    assert [(p["filter"], p["ra"]) for p in points] == [
+        ("f087", 10.00003),
+        ("f129", 10.0),
+        ("f146", 10.0),
+        ("f158", 10.00003),
+    ]
