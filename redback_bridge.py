@@ -105,10 +105,10 @@ def _model_registry() -> dict[str, dict]:
             "fit_params": ["f_nickel", "mej", "vej"],
             "fixed": {"temperature_floor": 5000.0, "kappa": 0.07, "kappa_gamma": 0.1},
             "priors": {
-                "t0": None,  # data-anchored (min detection mjd +/- window)
-                "f_nickel": (0.02, 0.4),
+                "t0": None,  # data-anchored (min detection mjd - 30 d .. min detection mjd)
+                "f_nickel": (0.02, 0.9),  # SNe Ia reach f_Ni ~ 0.5-0.8; 0.4 inflated mej
                 "mej": (0.3, 5.0),
-                "vej": (3000.0, 12000.0),
+                "vej": (3000.0, 25000.0),  # SNe Ia and Ic-BL routinely exceed 12000 km/s
             },
         },
         # p0 = initial spin period (ms), bp = dipole field (1e14 G).
@@ -277,7 +277,8 @@ def _prior_bounds(
         elif name == reg["t0_key"] and trigger_time is not None:
             lo, hi = trigger_time - t0_window, trigger_time + t0_window
         elif name == reg["t0_key"] and b is None:
-            lo, hi = min_mjd - 15.0, min_mjd + 10.0
+            # Explosion precedes first detection; 30 d covers post-gap peak discoveries.
+            lo, hi = min_mjd - 30.0, min_mjd
         else:
             lo, hi = b
         bounds[name] = (float(lo), float(hi))
