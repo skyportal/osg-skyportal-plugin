@@ -84,6 +84,22 @@ def _resolve_redshift(payload: dict) -> float | None:
     return None if value != value else value  # value != value is True only for NaN
 
 
+_DEDUPE_DAYS = 1e-3  # ~86 s: collapse duplicate alert + forced-phot rows
+
+
+def _dedupe_detections(dets: list) -> list:
+    """Collapse near-simultaneous detections in the same filter (alert + fp),
+    keeping the smaller-error measurement."""
+    out: list = []
+    for row in sorted(dets, key=lambda d: (d[1], d[0])):
+        if out and out[-1][1] == row[1] and abs(row[0] - out[-1][0]) <= _DEDUPE_DAYS:
+            if row[6] < out[-1][6]:
+                out[-1] = row
+        else:
+            out.append(row)
+    return sorted(out)
+
+
 def _photometry_rows(payload: dict) -> tuple[list, list, dict]:
     """Parse SkyPortal photometry into (detections, non-detections, band_map).
 
@@ -156,7 +172,7 @@ def _photometry_rows(payload: dict) -> tuple[list, list, dict]:
         lim = _limit_mag(row)
         if lim is not None:
             nondets.append((mjd, filt, band, inst, syst, lim))
-    return dets, nondets, band_map
+    return _dedupe_detections(dets), nondets, band_map
 
 
 def _select_upper_limits(dets: list, nondets: list) -> list:

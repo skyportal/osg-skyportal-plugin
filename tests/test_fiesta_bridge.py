@@ -52,6 +52,42 @@ def test_bright_forced_photometry_still_counts(tmp_path):
     assert fiesta_bridge.count_detections(payload) == 1
 
 
+def test_dedupe_and_bin_dense_detections(tmp_path):
+    # Duplicate alert + forced-phot at nearly identical MJD collapses to smaller magerr.
+    payload = _payload(
+        tmp_path,
+        [
+            "60000.5000,ztfg,19.1,0.10,830,80,20.5",
+            "60000.5002,ztfg,19.0,0.05,910,45,20.5",
+        ],
+    )
+    assert fiesta_bridge.count_detections(payload) == 1
+
+    # >200 points get inverse-variance binned into 0.5 d per-filter bins.
+    dense = [(60000.0 + 0.01 * i, "ztfg", 19.0, 0.1) for i in range(250)]
+    binned = fiesta_bridge._bin_dense_detections(dense)
+    assert len(binned) < 20
+
+
+def test_fiesta_overlay_clips_unphysical_magnitudes():
+    import numpy as np
+
+    class FakeModel:
+        def predict(self, x):
+            return np.array([1.0, 10.0, 50.0]), {"ztfg": np.array([19.0, 22.0, 85.0])}
+
+    curve = fiesta_bridge._fiesta_model_lightcurve(
+        FakeModel(),
+        {"tau_m": np.array([10.0, 12.0])},
+        {"redshift": 0.0},
+        ["ztfg"],
+        trigger_time=60000.0,
+        mag_max=28.0,
+    )
+    assert len(curve["ztfg"]) == 2
+    assert all(p[1] <= 28.0 and p[3] <= 28.0 for p in curve["ztfg"])
+
+
 def test_drop_unsupported_filters_skips_unrecognized_bands(monkeypatch):
     import sys
     import types

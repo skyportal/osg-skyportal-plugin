@@ -39,6 +39,17 @@ def test_lightcurve_arrays_keeps_mapped_bands_with_flux():
     assert flux == [100.0, 150.0] and ferr == [5.0, 6.0]
 
 
+def test_lightcurve_arrays_dedupes_same_epoch_keeping_smaller_fluxerr():
+    csv = _csv(
+        [
+            "60000.5000,ztfg,100.0,10.0,23.9,ab",
+            "60000.5004,ztfg,105.0,4.0,23.9,ab",
+        ]
+    )
+    mjd, flux, ferr, band = jb.lightcurve_arrays({"photometry": csv})
+    assert len(mjd) == 1 and flux == [105.0] and ferr == [4.0]
+
+
 def test_resolve_redshift_param_wins_then_csv():
     assert jb._resolve_redshift({"analysis_parameters": {"redshift": 0.1}}) == 0.1
     assert jb._resolve_redshift({"redshift": "redshift\n0.2\n"}) == 0.2
