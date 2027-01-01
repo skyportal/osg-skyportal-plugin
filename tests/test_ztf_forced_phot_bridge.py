@@ -112,19 +112,33 @@ def test_the_stack_is_subtracted_first_unless_it_may_hold_the_source():
     assert len(fp.template_sets(images, {**stack, "mjd": 61290.0}, first=61300.0)) == 1
 
 
-def test_one_field_and_quadrant_is_measured_the_best_covered_one():
+def test_each_field_and_quadrant_has_its_own_templates_the_best_covered_first():
     other = (1550, 8, 1)
     images = [image(58000.0, place=place) for place in (PLACE, other)]
     images += [image(61300.0 + k, place=PLACE) for k in range(3)]
     # more images, but with less than half of each cutout
     images += [image(61300.5 + k, place=other, edge=0.02) for k in range(5)]
-    chosen, refused = fp.select_images(images, {}, 61250.0, 61400.0, 2)
-    science, templates = chosen["ztfr"]
-    assert [(mjds(first), spares) for first, spares in science] == [
-        ([61301.0], []),
-        ([61302.0], []),
+    chosen, refused = fp.select_images(images, {}, 61250.0, 61400.0, 7)
+    assert refused == {}
+    measured = [[first[0] for first, _ in science] for science, _ in chosen["ztfr"]]
+    assert [mjds(science) for science in measured] == [
+        [61301.0, 61302.0],
+        [61300.5, 61301.5, 61302.5, 61303.5, 61304.5],
     ]
-    assert (mjds(templates[0][0]), refused) == ([58000.0], {})
+    for science, (_, templates) in zip(measured, chosen["ztfr"]):
+        assert {i["place"] for i in templates[0][0]} == {science[0]["place"]}
+
+
+def test_the_points_of_all_fields_are_put_together(irsa, forced_phot, tmp_path):
+    other = {"field": "1550"}
+    irsa.exposures = [irsa.exposure(58350.0), irsa.exposure(61300.0)]
+    irsa.exposures += [irsa.exposure(58360.0) | other, irsa.exposure(61301.0) | other]
+    out = run(tmp_path)
+    assert sorted(p["obs_id"].split("_")[2] for p in out["results"]["photometry"]) == [
+        "000504",
+        "001550",
+    ]
+    assert out["message"] == "2 ZTF flux(es) measured against images from 2018-08-20 to 2018-08-30"
 
 
 def test_exposures_beyond_the_most_allowed_are_told():
@@ -138,9 +152,9 @@ def test_stacks_get_a_baseline_from_before_the_source_without_the_templates():
     images = [image(58000.0 + k, depth=20 + k / 100) for k in range(80)]
     images += [image(61280.0), image(61300.0), image(61301.0)]
     chosen, _ = fp.select_images(images, {}, 61299.0, 61400.0, 9)
-    templates = mjds(chosen["ztfr"][1][0][0])
+    templates = mjds(chosen["ztfr"][0][1][0][0])
     added = fp.add_baseline(chosen, images)
-    science = [first[0]["mjd"] for first, _ in chosen["ztfr"][0]]
+    science = [first[0]["mjd"] for first, _ in chosen["ztfr"][0][0]]
     assert science[-2:] == [61300.0, 61301.0]
     assert len(added) == len(science) - 2 == fp.BASELINE
     # not the exposure from the days before, which may hold the source
@@ -196,6 +210,18 @@ def test_a_stack_leaves_out_an_outlier_but_not_a_source_that_changes():
     assert fp.average(steady)[0] == pytest.approx(100.0)
     rising = [point(61300.0 + k, 1000.0 + 100 * k) for k in range(5)]
     assert len(fp.average(rising)[2]) == 5
+
+
+def test_each_field_is_stacked_with_its_own_baseline():
+    points = []
+    for field, zero in (("000504", 50.0), ("001550", -80.0)):
+        held = [point(58000.0 + k, zero + (-1) ** k) for k in range(20)]
+        held += [point(61300.0, zero + 100.0)]
+        points += [p | {"obs_id": f"ztf_{p['mjd']}_{field}_zr_c16_o_q1"} for p in held]
+    bands = {"ztfr": {"photometry": points}}
+    fp.stack_bands(bands, {p["obs_id"] for p in points if p["mjd"] < 60000}, 7)
+    assert [p["flux"] for p in bands["ztfr"]["photometry"]] == pytest.approx([100.0, 100.0])
+    assert [level["flux"] for level in bands["ztfr"]["baseline"]] == pytest.approx([50.0, -80.0])
 
 
 def test_too_few_earlier_images_are_told_and_not_subtracted():

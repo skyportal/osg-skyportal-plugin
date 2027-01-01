@@ -1,8 +1,8 @@
 """ZTF forced photometry of a source: difference imaging with skydiff's forced-phot.
 
-For each filter, IRSA's images of the field and quadrant that hold the source best are
-differenced against an image from before them, and the PSF flux is measured at the source's
-position. Cutouts are downloaded, not whole quadrants.
+For each filter, IRSA's images are differenced against an image of the same field and quadrant
+from before them, and the PSF flux is measured at the source's position. Cutouts are downloaded,
+not whole quadrants.
 
 IRSA lists only released images without a login. With one, the plugin host logs in and the
 worker gets the session cookies, never the password. The host has no forced-phot, so it only
@@ -226,10 +226,11 @@ def template_sets(images: list[dict], stack: dict | None, first: float) -> list[
 def select_images(
     images: list[dict], stacks: dict, start: float, end: float, max_images: int
 ) -> tuple[dict, dict]:
-    """({band: (exposures, template sets to try in turn)}, {band: why it has none}).
+    """({band: [(exposures, template sets to try in turn)]}, {band: why it has none}).
 
-    The newest exposures in [start, end] of one field and quadrant: the one with the most, where
-    those that have the source nearer to an edge than half a cutout count less.
+    The newest exposures in [start, end], by field and quadrant since each has its own templates.
+    First comes the one with the most exposures, where those that have the source nearer to an
+    edge than half a cutout count less.
     """
     chosen, refused = {}, {}
     for code, band in FILTERS.items():
@@ -237,9 +238,11 @@ def select_images(
         for image in images:
             if image["filter"] == code:
                 places[image["place"]].append(image)
-        best = 0.0
+        asked = [i for held in places.values() for i in held if start <= i["mjd"] <= end]
+        newest = sorted(asked, key=lambda i: i["mjd"])[-max_images:]
+        sets = []
         for place, held in places.items():
-            science = [i for i in held if start <= i["mjd"] <= end][-max_images:]
+            science = [i for i in newest if i["place"] == place]
             if not science:
                 continue
             templates = template_sets(held, stacks.get((code, place)), science[0]["mjd"])
@@ -247,9 +250,10 @@ def select_images(
                 refused[band] = "no image from before the requested ones to subtract"
                 continue
             coverage = sum(min(1, i["edge"] * 120 / CUTOUT_ARCMIN) for i in science)
-            if coverage > best:
-                best = coverage
-                chosen[band] = [([image], []) for image in science], templates
+            sets.append((coverage, [([image], []) for image in science], templates))
+        if sets:
+            sets.sort(key=lambda s: -s[0])
+            chosen[band] = [(science, templates) for _, science, templates in sets]
     return chosen, {band: why for band, why in refused.items() if band not in chosen}
 
 
@@ -260,18 +264,19 @@ def same_place(images: list[dict], science: list[tuple]) -> list[dict]:
 
 
 def add_baseline(chosen: dict, images: list[dict]) -> set[str]:
-    """Add the newest exposures from before each band's requested ones, without its templates."""
+    """Add the newest exposures from before the requested ones of each place, not its templates."""
     added = set()
-    for band, (science, templates) in chosen.items():
-        before = science[0][0][0]["mjd"] - TEMPLATE_GAP_DAYS
-        subtracted = {i["obs_id"] for images_, _ in templates for i in images_}
-        earlier = [
-            i
-            for i in same_place(images, science)
-            if i["mjd"] < before and i["obs_id"] not in subtracted
-        ][-BASELINE:]
-        added.update(i["obs_id"] for i in earlier)
-        chosen[band] = [([i], []) for i in earlier] + science, templates
+    for sets in chosen.values():
+        for k, (science, templates) in enumerate(sets):
+            before = science[0][0][0]["mjd"] - TEMPLATE_GAP_DAYS
+            subtracted = {i["obs_id"] for images_, _ in templates for i in images_}
+            earlier = [
+                i
+                for i in same_place(images, science)
+                if i["mjd"] < before and i["obs_id"] not in subtracted
+            ][-BASELINE:]
+            added.update(i["obs_id"] for i in earlier)
+            sets[k] = [([i], []) for i in earlier] + science, templates
     return added
 
 
@@ -346,15 +351,22 @@ def stack(points: list[dict], baseline: list[dict], days: float) -> tuple[list[d
 
 
 def stack_bands(bands: dict, baseline: set[str], days: float) -> str:
-    """Replace the points of each band by stacks. Returns a note for the message."""
+    """Replace the points of each band by stacks, by place. Returns a note for the message."""
     exposures, unchecked = 0, []
     for band, result in bands.items():
-        points = [p for p in result["photometry"] if p["obs_id"] not in baseline]
-        before = [p for p in result["photometry"] if p["obs_id"] in baseline]
-        result["photometry"], result["baseline"] = stack(points, before, days)
+        places = defaultdict(lambda: ([], []))
+        for point in result["photometry"]:
+            place = tuple(point["obs_id"].split("_")[2:])
+            places[place][point["obs_id"] in baseline].append(point)
+        result["photometry"], result["baseline"] = [], []
+        for points, before in places.values():
+            stacks, level = stack(points, before, days)
+            result["photometry"] += stacks
+            if level:
+                result["baseline"].append(level)
+            elif points and band not in unchecked:
+                unchecked.append(band)
         exposures += sum(p["exposures"] for p in result["photometry"])
-        if points and result["baseline"] is None:
-            unchecked.append(band)
     note = f"; stacks of up to {days:g} days, from {exposures} exposure(s)"
     if unchecked:
         note += f"; too few earlier images to check the zero level in {', '.join(unchecked)}"
@@ -443,7 +455,7 @@ def run_from_skyportal_inputs(payload: dict, resource_id: str = "obj", work_dir=
     baseline = add_baseline(chosen, images) if days else set()
     cores = int(os.environ.get("OSG_NUM_CPUS", "1"))
     fetch = functools.partial(download, cookies=cookies)
-    bands, failed = measure_bands(ra, dec, chosen, work, cores, fetch)
+    bands, failed = measure_places(ra, dec, chosen, work, cores, fetch)
     add_programs(bands, images)
     if days:
         note = stack_bands(bands, baseline, days) + note
@@ -453,13 +465,36 @@ def run_from_skyportal_inputs(payload: dict, resource_id: str = "obj", work_dir=
     return out
 
 
+def measure_places(ra, dec, chosen: dict, work: Path, cores: int, fetch) -> tuple[dict, dict]:
+    """({band: its photometry}, {band: why it failed}) over all fields and quadrants."""
+    bands, failed = {}, {}
+    for k in range(max(map(len, chosen.values()))):
+        now = {band: sets[k] for band, sets in chosen.items() if k < len(sets)}
+        done, lost = measure_bands(ra, dec, now, work / str(k), cores, fetch)
+        for band, result in done.items():
+            if band not in bands:
+                bands[band] = result
+                continue
+            whole = bands[band]
+            for key in ("photometry", "left_out"):
+                whole[key] += result[key]
+            for key, pick in (("templates_from", min), ("templates_to", max)):
+                whole[key] = pick(whole[key], result[key])
+        failed.update(lost)
+        seen = [r["position"] for r in done.values() if r["position"]["measured"]]
+        if k == 0 and seen:
+            ra, dec = seen[0]["ra"], seen[0]["dec"]
+    return bands, {band: why for band, why in failed.items() if band not in bands}
+
+
 def dropped(chosen: dict, images: list[dict], start: float, end: float) -> str:
     """Says which filters had more exposures in the dates than were measured."""
     notes = ""
-    for band, (science, _) in chosen.items():
-        held = sum(start <= i["mjd"] <= end for i in same_place(images, science))
-        if held > len(science):
-            notes += f"; only the newest {len(science)} of {held} exposures in {band}"
+    for band, sets in chosen.items():
+        used = sum(len(science) for science, _ in sets)
+        held = sum(FILTERS[i["filter"]] == band and start <= i["mjd"] <= end for i in images)
+        if held > used:
+            notes += f"; only the newest {used} of {held} exposures in {band}"
     return notes
 
 
