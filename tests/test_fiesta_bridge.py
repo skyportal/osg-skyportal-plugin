@@ -52,6 +52,26 @@ def test_bright_forced_photometry_still_counts(tmp_path):
     assert fiesta_bridge.count_detections(payload) == 1
 
 
+def test_drop_unsupported_filters_skips_unrecognized_bands(monkeypatch):
+    import sys
+    import types
+
+    class FakeFilter:
+        def __init__(self, name):
+            if name not in ("ztfg", "lsstr"):
+                raise ValueError(f"Filter {name} not recognized")
+
+    filters_mod = types.ModuleType("fiesta.filters")
+    filters_mod.Filter = FakeFilter
+    monkeypatch.setitem(sys.modules, "fiesta", types.ModuleType("fiesta"))
+    monkeypatch.setitem(sys.modules, "fiesta.filters", filters_mod)
+
+    out = fiesta_bridge._drop_unsupported_filters(
+        {"ztfg": [[1, 19, 0.1]], "gotol": [[1, 19, 0.1]], "lsstr": [[2, 20, 0.1]]}
+    )
+    assert list(out) == ["ztfg", "lsstr"]
+
+
 def test_arnett_default_param_ranges_are_physical():
     """ArnettModel params must not fall into generic (-1, 5) / (-1.5, 2) / (0.01, 1) defaults."""
     tau_lo, tau_hi = fiesta_bridge._default_param_range("tau_m")

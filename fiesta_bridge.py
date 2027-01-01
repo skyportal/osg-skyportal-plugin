@@ -116,7 +116,7 @@ def _write_data_file(payload: dict, outdir: Path) -> tuple[Path, float, list[str
     nondets: list[tuple[float, str, float]] = []
     for row in table:
         filt, mjd = str(row["filter"]), float(row["mjd"])
-        if filt.endswith("MHz"):  # fiesta only reads radio bands named in GHz
+        if filt.lower().endswith("mhz"):  # fiesta only reads radio bands named in GHz
             continue
         mag, magerr = row["mag"], row["magerr"]
         if not (np.ma.is_masked(mag) or np.ma.is_masked(magerr)):
@@ -437,6 +437,21 @@ def _fiesta_model_lightcurve(model, posterior, fixed, filters, trigger_time, n_s
     return out
 
 
+def _drop_unsupported_filters(data: dict) -> dict:
+    """Drop filters unrecognized by fiesta's Filter registry so a stray band
+    (e.g. gotol or an unknown radio/survey filter) does not abort the fit."""
+    from fiesta.filters import Filter
+
+    kept: dict = {}
+    for filt, rows in data.items():
+        try:
+            Filter(filt)
+        except Exception:  # noqa: BLE001 — unrecognized bandpass; skip cleanly
+            continue
+        kept[filt] = rows
+    return kept
+
+
 def run_from_skyportal_inputs(
     payload: dict[str, Any], *, outdir: Path | None = None, resource_id: str = "obj", seed: int = 42
 ) -> dict[str, Any]:
@@ -473,8 +488,15 @@ def run_from_skyportal_inputs(
             "source": source,
             "n_detections": n_det,
         }
-    data = load_event_data(str(data_path))
+    data = _drop_unsupported_filters(load_event_data(str(data_path)))
     filters = list(data.keys())
+    if not filters:
+        return {
+            "status": "failure",
+            "message": "No filters supported by fiesta.",
+            "source": source,
+            "n_detections": 0,
+        }
     model, kind = _build_fiesta_model(source, params.get("em_transient_class"), filters)
     if source in _SN_TEMPERATURE_FLOOR_MODELS and getattr(model, "temperature_floor", None) is None:
         tf = params.get("temperature_floor", 5000.0)
