@@ -139,3 +139,39 @@ def test_photometry_rows_skips_radio_and_separates_ztf_lsst_overlays(tmp_path):
     }
     curves = mosfit_bridge._model_lightcurve(entry, band_map)
     assert set(curves) == {"ztfg", "lsstg"}
+
+
+def test_parameter_paths_tightens_texplosion_min_value(tmp_path, monkeypatch):
+    import json
+    import sys
+    import types
+
+    fake_pkg = tmp_path / "mosfit_pkg"
+    model_dir = fake_pkg / "models" / "default"
+    model_dir.mkdir(parents=True)
+    (model_dir / "parameters.json").write_text(
+        json.dumps({"texplosion": {"min_value": -500.0, "max_value": 0.0}})
+    )
+    mod = types.ModuleType("mosfit")
+    mod.__file__ = str(fake_pkg / "__init__.py")
+    monkeypatch.setitem(sys.modules, "mosfit", mod)
+
+    outdir = tmp_path / "out"
+    outdir.mkdir()
+    paths = mosfit_bridge._parameter_paths_for_model("default", outdir, -60.0)
+    assert len(paths) == 1 and paths[0].endswith("parameters_override.json")
+    patched = json.loads((outdir / "parameters_override.json").read_text())
+    assert patched["texplosion"]["min_value"] == -60.0
+
+    # Disabled when min_texplosion is None.
+    assert mosfit_bridge._parameter_paths_for_model("default", outdir, None) == ["parameters.json"]
+
+
+def test_resolve_redshift_handles_bare_and_empty_values():
+    import pytest
+
+    pytest.importorskip("astropy")
+    assert mosfit_bridge._resolve_redshift({"redshift": None}) is None
+    assert mosfit_bridge._resolve_redshift({"redshift": ""}) is None
+    assert mosfit_bridge._resolve_redshift({"redshift": "0.1"}) == pytest.approx(0.1)
+    assert mosfit_bridge._resolve_redshift({"redshift": "redshift\n--\n"}) is None
