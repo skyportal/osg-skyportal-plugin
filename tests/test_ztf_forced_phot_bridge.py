@@ -80,7 +80,7 @@ def test_images_near_an_edge_or_in_other_filters_are_left_out(irsa):
     irsa.exposures = [
         irsa.exposure(61300.0),
         irsa.exposure(61290.0, half=0.3),
-        irsa.exposure(61301.0, half=0.01),
+        irsa.exposure(61301.0, half=0.003),
         irsa.exposure(61302.0, code="zi"),
     ]
     found = fp.find_images(10.0, 20.0, ["zg", "zr"])

@@ -26,7 +26,14 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
-from roman_forced_phot_bridge import NJY_ZP, edge_distance, measure_bands, parse_dates, report
+from roman_forced_phot_bridge import (
+    EDGE_MARGIN_DEG,
+    NJY_ZP,
+    edge_distance,
+    measure_bands,
+    parse_dates,
+    report,
+)
 from roman_slitless_bridge import _list, _number, source_position
 
 IRSA = "https://irsa.ipac.caltech.edu"
@@ -44,7 +51,6 @@ DEFAULT_MAX_IMAGES = 100
 MOST_IMAGES = 300
 # At high galactic latitudes, smaller cutouts often lack the 12 stars that forced-phot needs.
 CUTOUT_ARCMIN = 12
-EDGE_MARGIN_DEG = 1 / 60
 # Images from the days before the first one measured may already hold the source.
 TEMPLATE_GAP_DAYS = 30
 TEMPLATES = 5
