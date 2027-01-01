@@ -26,10 +26,16 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-DEFAULTS = {"source": "arnett", "n_particles": 500}
+DEFAULTS = {"source": "arnett", "n_particles": 500, "error_budget": 0.05}
 _CURVE_NPTS = 100
+_CURVE_SAMPLES = 30
 _MOVES_PER_STAGE = 10
 _MAX_MOVE_STEPS = 200
+_DEDUPE_DAYS = 1e-3  # ~86 s: collapse duplicate alert + forced-phot rows
+_MAX_UNBINNED_DETS = 200
+_BIN_DAYS = 0.5
+_MAX_OVERLAY_MAG = 32.0
+_MAX_MEDIAN_RESIDUAL = 5.0
 # redback/jax_supernovae bandpass registry (register_all_bandpasses). SkyPortal
 # filters are mapped onto these; observations in unmappable bands are dropped
 # (real sources carry multi-survey photometry with many filter names).
@@ -105,10 +111,10 @@ def _model_registry() -> dict[str, dict]:
             "fit_params": ["f_nickel", "mej", "vej"],
             "fixed": {"temperature_floor": 5000.0, "kappa": 0.07, "kappa_gamma": 0.1},
             "priors": {
-                "t0": None,  # data-anchored (min detection mjd +/- window)
-                "f_nickel": (0.02, 0.4),
+                "t0": None,  # data-anchored (min detection mjd - 30 d .. min detection mjd)
+                "f_nickel": (0.02, 0.9),  # SNe Ia reach f_Ni ~ 0.5-0.8; 0.4 inflated mej
                 "mej": (0.3, 5.0),
-                "vej": (3000.0, 12000.0),
+                "vej": (3000.0, 25000.0),  # SNe Ia and Ic-BL routinely exceed 12000 km/s
             },
         },
         # p0 = initial spin period (ms), bp = dipole field (1e14 G).
@@ -173,6 +179,43 @@ def _model_registry() -> dict[str, dict]:
     }
 
 
+def _dedupe_and_bin(
+    rows: list[tuple[float, float, float, str]],
+    max_dets: int = _MAX_UNBINNED_DETS,
+    bin_days: float = _BIN_DAYS,
+) -> list[tuple[float, float, float, str]]:
+    """Collapse duplicate alert + forced-phot rows within ~86 s per band
+    (keeping the smaller-error point), and inverse-variance bin dense (>200 pt)
+    light curves into 0.5 d per-band bins."""
+    import math
+
+    deduped: list[tuple[float, float, float, str]] = []
+    for row in sorted(rows, key=lambda r: (r[3], r[0])):
+        if deduped and deduped[-1][3] == row[3] and abs(row[0] - deduped[-1][0]) <= _DEDUPE_DAYS:
+            if row[2] < deduped[-1][2]:
+                deduped[-1] = row
+        else:
+            deduped.append(row)
+    if len(deduped) <= max_dets:
+        return sorted(deduped, key=lambda r: r[0])
+
+    buckets: dict[tuple[str, int], list[tuple[float, float, float]]] = {}
+    for mjd, mag, err, band in deduped:
+        buckets.setdefault((band, int(math.floor(mjd / bin_days))), []).append((mjd, mag, err))
+    binned: list[tuple[float, float, float, str]] = []
+    for (band, _), grp in buckets.items():
+        if len(grp) == 1:
+            t, m, e = grp[0]
+            binned.append((t, m, e, band))
+            continue
+        ws = [1.0 / (max(e, 1e-4) ** 2) for _, _, e in grp]
+        wsum = sum(ws)
+        t = sum(ti * w for (ti, _, _), w in zip(grp, ws)) / wsum
+        m = sum(mi * w for (_, mi, _), w in zip(grp, ws)) / wsum
+        binned.append((t, m, 1.0 / math.sqrt(wsum), band))
+    return sorted(binned, key=lambda r: r[0])
+
+
 def _parse_photometry(payload: dict) -> tuple[list, list, list, list, int, float]:
     """SkyPortal photometry CSV -> flat (times_mjd, mags, magerrs, bands), plus
     (n_detections, min detection mjd). Detections only for now."""
@@ -199,7 +242,7 @@ def _parse_photometry(payload: dict) -> tuple[list, list, list, list, int, float
                 return 1.0857362 / me
         return None
 
-    times, mags, errs, bands = [], [], [], []
+    rows: list[tuple[float, float, float, str]] = []
     for row in table:
         mag, magerr = row["mag"], row["magerr"]
         if np.ma.is_masked(mag) or np.ma.is_masked(magerr):
@@ -218,10 +261,12 @@ def _parse_photometry(payload: dict) -> tuple[list, list, list, list, int, float
         b = _band(str(row["filter"]))
         if b not in _SUPPORTED:  # no bandpass for this filter -> skip
             continue
-        times.append(float(row["mjd"]))
-        mags.append(magf)
-        errs.append(errf)
-        bands.append(b)
+        rows.append((float(row["mjd"]), magf, errf, b))
+    rows = _dedupe_and_bin(rows)
+    times = [r[0] for r in rows]
+    mags = [r[1] for r in rows]
+    errs = [r[2] for r in rows]
+    bands = [r[3] for r in rows]
     return times, mags, errs, bands, len(times), (min(times) if times else 0.0)
 
 
@@ -277,7 +322,8 @@ def _prior_bounds(
         elif name == reg["t0_key"] and trigger_time is not None:
             lo, hi = trigger_time - t0_window, trigger_time + t0_window
         elif name == reg["t0_key"] and b is None:
-            lo, hi = min_mjd - 15.0, min_mjd + 10.0
+            # Explosion precedes first detection; 30 d covers post-gap peak discoveries.
+            lo, hi = min_mjd - 30.0, min_mjd
         else:
             lo, hi = b
         bounds[name] = (float(lo), float(hi))
@@ -305,27 +351,135 @@ def _build_source(reg: dict, fixed: dict, medians: dict):
     )
 
 
-def _model_lightcurve(source: str, fixed: dict, medians: dict, unique_bands, t_grid_days) -> dict:
-    """Per-filter model mags at the posterior medians over ``t_grid_days`` (source
-    days from t0), in the overlay shape {filter: [[mjd, med, lo, hi]]}. Medians are
-    concrete, so the source builder runs eagerly here."""
+def _band_labels(payload: dict) -> dict[str, list[str]]:
+    """Map each redback bandpass name back to the original SkyPortal filter
+    name(s) present in the payload so overlays keep native keys (e.g. ztfi, lsstg)."""
+    from astropy.table import Table
+
+    table = Table.read(payload["photometry"], format="ascii.csv")
+    labels: dict[str, list[str]] = {}
+    for row in table:
+        orig = str(row["filter"])
+        mapped = _band(orig)
+        if mapped not in _SUPPORTED:
+            continue
+        lst = labels.setdefault(mapped, [])
+        if orig not in lst:
+            lst.append(orig)
+    return labels
+
+
+def _model_lightcurve(
+    source: str,
+    fixed: dict,
+    medians: dict,
+    unique_bands,
+    t_grid_days,
+    samples: dict | None = None,
+    n_samples: int = _CURVE_SAMPLES,
+    mag_max: float = _MAX_OVERLAY_MAG,
+    band_labels: dict[str, list[str]] | None = None,
+) -> dict:
+    """Per-filter median + 16/84 apparent-mag curves over ``t_grid_days`` (source
+    days from t0), in the overlay shape {filter: [[mjd, med, lo, hi]]}. Draws up
+    to ``n_samples`` posterior realizations when ``samples`` is supplied."""
     import numpy as np
 
     reg = _model_registry()[source]
-    t0 = float(medians.get(reg["t0_key"], 0.0))
+    t0_key = reg["t0_key"]
+    t0_med = float(medians.get(t0_key, 0.0))
+    t_arr = np.asarray(t_grid_days, dtype=float)
+    mjd_grid = t_arr + t0_med
+
+    if samples and len(samples.get(t0_key, [])) >= 3:
+        n = len(samples[t0_key])
+        idx = np.linspace(0, n - 1, min(n_samples, n)).astype(int)
+        acc: dict[str, list] = {f: [] for f in unique_bands}
+        for i in idx:
+            draw = {k: float(np.asarray(v)[i]) for k, v in samples.items()}
+            src = _build_source(reg, fixed, draw)
+            mjd_i = t_arr + float(draw.get(t0_key, t0_med))
+            for filt in unique_bands:
+                mags_i = np.asarray(src.bandmag({"amplitude": 1.0}, filt, t_grid_days), dtype=float)
+                acc[filt].append(np.interp(mjd_grid, mjd_i, mags_i, left=np.nan, right=np.nan))
+        curve: dict[str, list] = {}
+        for filt, rows in acc.items():
+            A = np.vstack(rows)
+            valid = np.any(np.isfinite(A), axis=0)
+            if not np.any(valid):
+                continue
+            A = A[:, valid]
+            grid = mjd_grid[valid]
+            med = np.nanmedian(A, axis=0)
+            lo = np.nanpercentile(A, 16, axis=0)
+            hi = np.nanpercentile(A, 84, axis=0)
+            pts = [
+                [
+                    float(grid[i]),
+                    float(med[i]),
+                    float(min(lo[i], mag_max)),
+                    float(min(hi[i], mag_max)),
+                ]
+                for i in range(len(grid))
+                if np.isfinite(med[i]) and med[i] <= mag_max
+            ]
+            for key in (band_labels or {}).get(filt) or [filt]:
+                curve[key] = pts
+        return curve
+
     src = _build_source(reg, fixed, medians)
-    mjds = np.asarray(t_grid_days) + t0
-    curve: dict[str, list] = {}
+    curve = {}
     for filt in unique_bands:
         mags = np.asarray(src.bandmag({"amplitude": 1.0}, filt, t_grid_days))
-        # Drop non-finite points (e.g. epochs before the model's first phase, or
-        # bands outside a model's valid range) so the overlay JSON stays clean.
-        curve[filt] = [
+        # Drop non-finite / unphysically faint points so the overlay stays clean.
+        pts = [
             [float(m), float(mag), float(mag), float(mag)]
-            for m, mag in zip(mjds, mags)
-            if np.isfinite(mag)
+            for m, mag in zip(mjd_grid, mags)
+            if np.isfinite(mag) and mag <= mag_max
         ]
+        for key in (band_labels or {}).get(filt) or [filt]:
+            curve[key] = pts
     return curve
+
+
+def _fit_quality_error(
+    samples: dict,
+    times: list[float],
+    mags: list[float],
+    bands: list[str],
+    curve: dict | None,
+) -> str | None:
+    """Reject collapsed posteriors (p16 == p84 across every parameter) or
+    catastrophic magnitude mismatches instead of surfacing broken fits."""
+    import numpy as np
+
+    if samples:
+        widths = []
+        for vals in samples.values():
+            arr = np.asarray(vals, dtype=float)
+            if len(arr) >= 4:
+                p16, p84 = np.nanpercentile(arr, [16, 84])
+                widths.append(float(p84 - p16))
+        if widths and all(w <= 0.0 for w in widths):
+            return "redback fit collapsed onto a single point (degenerate posterior)."
+
+    if curve:
+        resids = []
+        by_band = {
+            f: (np.array([p[0] for p in pts]), np.array([p[1] for p in pts]))
+            for f, pts in curve.items()
+            if pts
+        }
+        for t, m, b in zip(times, mags, bands):
+            if b not in by_band:
+                continue
+            ct, cm = by_band[b]
+            if ct[0] <= t <= ct[-1]:
+                resids.append(abs(float(np.interp(t, ct, cm)) - m))
+        if resids and float(np.median(resids)) > _MAX_MEDIAN_RESIDUAL:
+            med_r = float(np.median(resids))
+            return f"redback fit diverged from photometry (median residual {med_r:.1f} mag)."
+    return None
 
 
 def _sample_posterior(loglike, bounds: dict, n_particles: int, seed: int):
@@ -475,10 +629,12 @@ def run_from_skyportal_inputs(
     fixed["redshift"] = redshift
     fixed["lum_dist"] = float(luminosity_distance_cm(fixed["redshift"]))
 
+    err_floor = float(params.get("error_budget", DEFAULTS["error_budget"]))
+    y_err = np.hypot(np.array(errs, dtype=float), err_floor)
     transient = Transient(
         time=np.array(times),
         y=np.array(mags),
-        y_err=np.array(errs),
+        y_err=y_err,
         bands=bands,
         data_mode="magnitude",
         name=str(resource_id),
@@ -520,11 +676,33 @@ def run_from_skyportal_inputs(
         "log_evidence": log_evidence,
         "log_evidence_error": log_evidence_error,
     }
+    labels = _band_labels(payload)
+    mag_cap = min(_MAX_OVERLAY_MAG, (max(mags) + 6.0) if mags else _MAX_OVERLAY_MAG)
     try:
-        out["model_lightcurve"] = _model_lightcurve(source, fixed, medians, unique_bands, t_grid)
+        out["model_lightcurve"] = _model_lightcurve(
+            source,
+            fixed,
+            medians,
+            unique_bands,
+            t_grid,
+            samples=samples,
+            mag_max=mag_cap,
+            band_labels=labels,
+        )
     except Exception as e:  # noqa: BLE001 — a fit can succeed even if the overlay fails
         out["model_lightcurve"] = None
         out["message"] += f" (overlay unavailable: {e})"
+    fitted_labels = [labels[b][0] for b in bands]
+    quality_err = _fit_quality_error(
+        samples, times, mags, fitted_labels, out.get("model_lightcurve")
+    )
+    if quality_err:
+        return {
+            "status": "failure",
+            "source": source,
+            "n_detections": n_det,
+            "message": quality_err,
+        }
     out["posterior_samples"] = {name: values.tolist() for name, values in samples.items()}
 
     # The wrapper attaches this file as the SkyPortal "results" blob (same

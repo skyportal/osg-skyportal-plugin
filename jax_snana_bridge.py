@@ -21,14 +21,46 @@ import math
 from pathlib import Path  # noqa: F401
 from typing import Any
 
-# SkyPortal filter name -> jax-snana built-in filter name. ZTF/P48 and ATLAS are
-# in the bundled catalogue; extend this map to add more built-in bands.
+# SkyPortal filter name -> jax-snana built-in filter name (from
+# jax_snlc_core/data/calibration/filters.yaml).
 BAND_MAP = {
     "ztfg": "p48g",
     "ztfr": "p48r",
     "ztfi": "p48i",
     "atlasc": "c_ATLAS",
     "atlaso": "o_ATLAS",
+    "lsstu": "u_LSST",
+    "lsstg": "g_LSST",
+    "lsstr": "r_LSST",
+    "lssti": "i_LSST",
+    "lsstz": "z_LSST",
+    "lssty": "y_LSST",
+    "desg": "g_DES",
+    "desr": "r_DES",
+    "desi": "i_DES",
+    "desz": "z_DES",
+    "desy": "y_DES",
+    "ps1::g": "g_PS1",
+    "ps1::r": "r_PS1",
+    "ps1::i": "i_PS1",
+    "ps1::z": "z_PS1",
+    "ps1::y": "y_PS1",
+    "ps1__g": "g_PS1",
+    "ps1__r": "r_PS1",
+    "ps1__i": "i_PS1",
+    "ps1__z": "z_PS1",
+    "ps1__y": "y_PS1",
+    "sdssu": "u_prime",
+    "sdssg": "g_prime",
+    "sdssr": "r_prime",
+    "sdssi": "i_prime",
+    "sdssz": "z_prime",
+    "uvot::uvw2": "UVW2",
+    "uvot::uvm2": "UVM2",
+    "uvot::uvw1": "UVW1",
+    "uvot::u": "U_SWIFT",
+    "uvot::b": "B_SWIFT",
+    "uvot::v": "V_SWIFT",
 }
 
 # SkyPortal flux photometry (format=flux, magsys=ab) is micro-Jy AB on this
@@ -90,10 +122,14 @@ def _resolve_redshift(payload: dict):
     return _to_float(rows[0].get("redshift")) if rows else None
 
 
+_DEDUPE_DAYS = 1e-3  # ~86 s: collapse duplicate alert + forced-phot rows
+
+
 def lightcurve_arrays(payload: dict):
     """SkyPortal flux photometry -> (mjd, flux, flux_err, band) for mapped filters.
-    Only finite flux with a positive error in a built-in band is kept."""
-    mjd, flux, ferr, band = [], [], [], []
+    Only finite flux with a positive error in a built-in band is kept; duplicate
+    alert + forced-phot rows within ~86 s per band keep the smaller fluxerr."""
+    rows: list[tuple[float, float, float, str]] = []
     for r in _read_csv(payload.get("photometry")):
         f = str(r.get("filter", "")).strip().lower()
         if f not in BAND_MAP:
@@ -101,11 +137,21 @@ def lightcurve_arrays(payload: dict):
         t, fl, fe = _to_float(r.get("mjd")), _to_float(r.get("flux")), _to_float(r.get("fluxerr"))
         if t is None or fl is None or fe is None or fe <= 0:
             continue
-        mjd.append(t)
-        flux.append(fl)
-        ferr.append(fe)
-        band.append(f)
-    return mjd, flux, ferr, band
+        rows.append((t, fl, fe, f))
+    deduped: list[tuple[float, float, float, str]] = []
+    for row in sorted(rows, key=lambda x: (x[3], x[0])):
+        if deduped and deduped[-1][3] == row[3] and abs(row[0] - deduped[-1][0]) <= _DEDUPE_DAYS:
+            if row[2] < deduped[-1][2]:
+                deduped[-1] = row
+        else:
+            deduped.append(row)
+    deduped.sort(key=lambda x: x[0])
+    return (
+        [r[0] for r in deduped],
+        [r[1] for r in deduped],
+        [r[2] for r in deduped],
+        [r[3] for r in deduped],
+    )
 
 
 def _model_lightcurve(fitter, result, bands: dict, t0: float, redshift: float) -> dict:

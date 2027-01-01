@@ -41,7 +41,14 @@ def _resolve_redshift(payload: dict) -> float | None:
         return None
     from astropy.table import Table
 
-    table = Table.read(src, format="ascii.csv")
+    try:
+        table = Table.read(src, format="ascii.csv")
+    except Exception:  # noqa: BLE001 — bare scalar or empty string rather than CSV
+        try:
+            value = float(src)
+        except (TypeError, ValueError):
+            return None
+        return None if value != value else value
     if len(table) == 0 or "redshift" not in table.colnames:
         return None
     # A missing/masked redshift comes through as a masked element, and float() of
@@ -53,6 +60,56 @@ def _resolve_redshift(payload: dict) -> float | None:
     except (TypeError, ValueError):
         return None
     return None if value != value else value  # value != value is True only for NaN
+
+
+_DEDUPE_DAYS = 1e-3  # ~86 s: collapse duplicate alert + forced-phot rows
+_MAX_UNBINNED_DETS = 200
+_BIN_DAYS = 0.5
+_MAX_OVERLAY_MAG = 32.0
+
+
+def _dedupe_detections(
+    dets: list[tuple[float, str, float, float]],
+) -> list[tuple[float, str, float, float]]:
+    """Collapse same-epoch alert + forced-phot detections in the same filter,
+    keeping the smaller-error measurement."""
+    out: list[tuple[float, str, float, float]] = []
+    for row in sorted(dets, key=lambda d: (d[1], d[0])):
+        if out and out[-1][1] == row[1] and abs(row[0] - out[-1][0]) <= _DEDUPE_DAYS:
+            if row[3] < out[-1][3]:
+                out[-1] = row
+        else:
+            out.append(row)
+    return sorted(out)
+
+
+def _bin_dense_detections(
+    dets: list[tuple[float, str, float, float]],
+    max_dets: int = _MAX_UNBINNED_DETS,
+    bin_days: float = _BIN_DAYS,
+) -> list[tuple[float, str, float, float]]:
+    """Inverse-variance bin very dense light curves (> max_dets) per filter so
+    1000-point LSST/AGN sources don't spend hours in SMC."""
+    if len(dets) <= max_dets:
+        return dets
+    import math
+
+    buckets: dict[tuple[str, int], list[tuple[float, float, float]]] = {}
+    for mjd, filt, mag, err in dets:
+        buckets.setdefault((filt, int(math.floor(mjd / bin_days))), []).append((mjd, mag, err))
+    binned: list[tuple[float, str, float, float]] = []
+    for (filt, _), rows in buckets.items():
+        if len(rows) == 1:
+            mjd, mag, err = rows[0]
+            binned.append((mjd, filt, mag, err))
+            continue
+        ws = [1.0 / (max(e, 1e-4) ** 2) for _, _, e in rows]
+        wsum = sum(ws)
+        mjd = sum(t * w for (t, _, _), w in zip(rows, ws)) / wsum
+        mag = sum(m * w for (_, m, _), w in zip(rows, ws)) / wsum
+        err = 1.0 / math.sqrt(wsum)
+        binned.append((mjd, filt, mag, err))
+    return sorted(binned)
 
 
 def _write_data_file(payload: dict, outdir: Path) -> tuple[Path, float, list[str], int]:
@@ -109,7 +166,7 @@ def _write_data_file(payload: dict, outdir: Path) -> tuple[Path, float, list[str
     nondets: list[tuple[float, str, float]] = []
     for row in table:
         filt, mjd = str(row["filter"]), float(row["mjd"])
-        if filt.endswith("MHz"):  # fiesta only reads radio bands named in GHz
+        if filt.lower().endswith("mhz"):  # fiesta only reads radio bands named in GHz
             continue
         mag, magerr = row["mag"], row["magerr"]
         if not (np.ma.is_masked(mag) or np.ma.is_masked(magerr)):
@@ -124,6 +181,8 @@ def _write_data_file(payload: dict, outdir: Path) -> tuple[Path, float, list[str
         lim = _limit_mag(row)
         if lim is not None:
             nondets.append((mjd, filt, lim))
+
+    dets = _bin_dense_detections(_dedupe_detections(dets))
 
     # Keep the single most-recent upper limit before the first detection (pins
     # the explosion epoch — "not there yet") plus every upper limit within the
@@ -169,6 +228,55 @@ def count_detections(payload: dict) -> int:
     return n_det
 
 
+# Supernova analytical models whose blackbody SED cools without a floor by
+# default in fiestaEM, causing optical mags to plunge to ~70 mag at late times.
+_SN_TEMPERATURE_FLOOR_MODELS = {
+    "ArnettModel",
+    "NickelCobaltModel",
+    "MagnetarPoweredSNModel",
+    "CSMInteractionModel",
+}
+
+_DEFAULT_T0_SHIFT_RANGE = (-30.0, -0.1)
+
+
+def _truthy(val: Any) -> bool:
+    return str(val or "").strip().lower() in ("true", "1", "yes", "t")
+
+
+class _TimeShiftedModel:
+    """Wraps an analytic model without an internal epoch param so explosion
+    offset ``t0`` (days relative to trigger_time) is sampled instead of pinned
+    to ``first_det - 2 d``."""
+
+    returns_observer_times = True
+
+    def __init__(self, inner):
+        self._inner = inner
+        self.name = getattr(inner, "name", type(inner).__name__)
+        self.filters = list(inner.filters)
+        self.Filters = getattr(inner, "Filters", [])
+        self.times = inner.times
+        self.parameter_names = [*inner.parameter_names, "t0"]
+
+    def predict_observer(self, x):
+        t_src, mag_app = self._inner.predict(x)
+        z = x.get("redshift", 0.0)
+        t_obs = t_src * (1.0 + z) + x["t0"]
+        return t_obs, {f: mag_app[f] for f in self.filters if f in mag_app}
+
+    def predict(self, x):
+        import jax.numpy as jnp
+
+        t_obs, mag_app = self.predict_observer(x)
+        # Two flat dark guard points keep EMLikelihood's linear left-extrapolation
+        # at 99 mag before explosion regardless of whether the model rises or falls.
+        t_pad = jnp.concatenate([jnp.stack([t_obs[0] - 1.0, t_obs[0] - 1e-3]), t_obs])
+        faint = jnp.array([99.0, 99.0], dtype=t_obs.dtype)
+        mags_pad = {f: jnp.concatenate([faint, m]) for f, m in mag_app.items()}
+        return t_pad, mags_pad
+
+
 def _default_param_range(
     name: str, mag_bright: float | None = None, mag_faint: float | None = None
 ) -> tuple[float, float]:
@@ -185,6 +293,19 @@ def _default_param_range(
         if mag_faint is not None:
             return (mag_faint + 1.5, mag_faint + 6.0)
         return (22.0, 30.0)
+    # ArnettModel / SN analytical physical scales (must precede generic patterns).
+    if nl == "tau_m":
+        return (1.0, 40.0)  # positive Arnett diffusion timescale (days)
+    if nl == "log10_mni":
+        return (-2.5, 0.3)  # ~0.003-2 M_sun of 56Ni
+    if nl == "v_phot":
+        return (0.3, 3.0)  # 1e9 cm/s -> 3000-30000 km/s
+    if nl == "f_nickel":
+        return (0.02, 0.9)
+    if nl == "t_0":
+        return (1.0, 100.0)  # gamma-ray trapping timescale (days)
+    if nl == "t_0_turn":
+        return (0.5, 50.0)  # TDE fallback turn-on time (days)
     # EvolvingBlackbody physical scales (log10 K / log10 cm / days).
     if "log10_temperature" in nl:
         return (3.3, 4.6)  # ~2000-40000 K
@@ -279,13 +400,18 @@ def _build_fiesta_prior(
         for name in model.parameter_names:
             if name in ("redshift", "luminosity_distance"):
                 continue
-            pl.append(make(name, *_default_param_range(name, *mags_for(name))))
+            if name == "t0" and getattr(model, "returns_observer_times", False):
+                pl.append(make(name, *_DEFAULT_T0_SHIFT_RANGE))
+            else:
+                pl.append(make(name, *_default_param_range(name, *mags_for(name))))
     if sample_distance:
-        pl.append(make("luminosity_distance", 1.0, 1000.0))
+        pl.append(make("luminosity_distance", 1.0, 1500.0))
     return ConstrainedPrior(pl)
 
 
-def _fiesta_model_lightcurve(model, posterior, fixed, filters, trigger_time, n_samples=50):
+def _fiesta_model_lightcurve(
+    model, posterior, fixed, filters, trigger_time, n_samples=50, mag_max=_MAX_OVERLAY_MAG
+):
     """Per-filter median + 16/84 apparent-mag curves on an MJD grid, via the
     model's own predict() over posterior samples (for the photometry overlay)."""
     import numpy as np
@@ -294,6 +420,48 @@ def _fiesta_model_lightcurve(model, posterior, fixed, filters, trigger_time, n_s
     n = len(posterior[keys[0]])
     idx = np.linspace(0, n - 1, min(n_samples, n)).astype(int)
     z = float(fixed.get("redshift", 0.0))
+    observer_times = getattr(model, "returns_observer_times", False)
+    if observer_times:
+        # Each posterior draw has its own explosion offset t0, so interpolate
+        # every draw onto a common observer-frame MJD grid before taking quantiles.
+        draws: list[tuple[Any, dict[str, Any]]] = []
+        for i in idx:
+            x = {k: float(np.asarray(posterior[k])[i]) for k in keys}
+            x.update(fixed)
+            t_obs, mags = model.predict_observer(x)
+            draws.append((trigger_time + np.asarray(t_obs, dtype=float), mags))
+        if not draws:
+            return {}
+        med_t0 = float(np.median(np.asarray(posterior["t0"])))
+        t_src = np.asarray(model.times, dtype=float)
+        mjd_grid = trigger_time + t_src * (1.0 + z) + med_t0
+        out: dict[str, list] = {}
+        for f in filters:
+            samples = [
+                np.interp(
+                    mjd_grid, mjd_i, np.asarray(mags[f], dtype=float), left=np.nan, right=np.nan
+                )
+                for mjd_i, mags in draws
+                if f in mags
+            ]
+            if not samples:
+                continue
+            A = np.vstack(samples)
+            valid = np.any(np.isfinite(A), axis=0)
+            if not np.any(valid):
+                continue
+            A = A[:, valid]
+            grid = mjd_grid[valid]
+            med = np.nanmedian(A, axis=0)
+            lo = np.nanpercentile(A, 16, axis=0)
+            hi = np.nanpercentile(A, 84, axis=0)
+            out[f] = [
+                [float(grid[i]), float(med[i]), float(lo[i]), float(hi[i])]
+                for i in range(len(grid))
+                if np.isfinite(med[i])
+            ]
+        return out
+
     acc: dict[str, list] = {f: [] for f in filters}
     times = None
     for i in idx:
@@ -304,7 +472,7 @@ def _fiesta_model_lightcurve(model, posterior, fixed, filters, trigger_time, n_s
         for f in filters:
             if f in mags:
                 acc[f].append(np.asarray(mags[f], dtype=float))
-    out: dict[str, list] = {}
+    out = {}
     if times is None:
         return out
     mjd = trigger_time + times * (1.0 + z)  # source -> observer frame
@@ -316,11 +484,31 @@ def _fiesta_model_lightcurve(model, posterior, fixed, filters, trigger_time, n_s
         lo = np.nanpercentile(A, 16, axis=0)
         hi = np.nanpercentile(A, 84, axis=0)
         out[f] = [
-            [float(mjd[i]), float(med[i]), float(lo[i]), float(hi[i])]
+            [
+                float(mjd[i]),
+                float(med[i]),
+                float(min(lo[i], mag_max)),
+                float(min(hi[i], mag_max)),
+            ]
             for i in range(len(times))
-            if np.isfinite(med[i])
+            if np.isfinite(med[i]) and med[i] <= mag_max
         ]
     return out
+
+
+def _drop_unsupported_filters(data: dict) -> dict:
+    """Drop filters unrecognized by fiesta's Filter registry so a stray band
+    (e.g. gotol or an unknown radio/survey filter) does not abort the fit."""
+    from fiesta.filters import Filter
+
+    kept: dict = {}
+    for filt, rows in data.items():
+        try:
+            Filter(filt)
+        except Exception:  # noqa: BLE001 — unrecognized bandpass; skip cleanly
+            continue
+        kept[filt] = rows
+    return kept
 
 
 def run_from_skyportal_inputs(
@@ -359,9 +547,33 @@ def run_from_skyportal_inputs(
             "source": source,
             "n_detections": n_det,
         }
-    data = load_event_data(str(data_path))
+    data = _drop_unsupported_filters(load_event_data(str(data_path)))
     filters = list(data.keys())
+    if not filters:
+        return {
+            "status": "failure",
+            "message": "No filters supported by fiesta.",
+            "source": source,
+            "n_detections": 0,
+        }
     model, kind = _build_fiesta_model(source, params.get("em_transient_class"), filters)
+    if source in _SN_TEMPERATURE_FLOOR_MODELS and getattr(model, "temperature_floor", None) is None:
+        tf = params.get("temperature_floor", 5000.0)
+        if tf is not None:
+            model.temperature_floor = float(5000.0 if str(tf).strip() == "" else tf)
+
+    raw_params = payload.get("analysis_parameters") or {}
+    explicit_trigger = (
+        "trigger_time" in raw_params
+        and raw_params["trigger_time"] is not None
+        and str(raw_params["trigger_time"]).strip() != ""
+    )
+    if (
+        kind == "analytic"
+        and not explicit_trigger
+        and not any(p in model.parameter_names for p in ("t0", "temp_peak_time"))
+    ):
+        model = _TimeShiftedModel(model)
 
     # Observed apparent-magnitude span per band (detections have finite error;
     # upper limits are inf) — used to anchor each band's amp/base priors.
@@ -375,8 +587,15 @@ def run_from_skyportal_inputs(
 
     redshift = _resolve_redshift(payload)
     have_z = redshift is not None and redshift > 0
+    if kind != "phenomenological" and _truthy(params.get("require_redshift")) and not have_z:
+        return {
+            "status": "failure",
+            "message": f"{source} requires a redshift, and the source has none.",
+            "source": source,
+            "n_detections": n_det,
+        }
     # With no measured redshift we can't fix the distance, so SAMPLE over it: the
-    # prior then includes luminosity_distance (1-1000 Mpc) as a free parameter and
+    # prior then includes luminosity_distance (1-1500 Mpc) as a free parameter and
     # model.predict() scales each posterior draw by the sampled distance. An explicit
     # analysis_parameters['sample_distance'] still wins. Redshift is fixed to 0 in
     # this case (z=0 observer frame for the mjd grid); the distance carries the fit.
@@ -397,28 +616,50 @@ def run_from_skyportal_inputs(
         else:
             fixed["luminosity_distance"] = float(params.get("luminosity_distance", 100.0))
 
+    prior_overrides = params.get("prior_ranges") or {}
     prior = _build_fiesta_prior(
         model,
         kind,
-        params.get("prior_ranges") or {},
+        prior_overrides,
         sample_distance,
         band_mags,
         global_mags,
     )
-    trigger_time = float(params.get("trigger_time", t0 - float(params.get("t0_offset", 2.0))))
+    time_shifted = getattr(model, "returns_observer_times", False)
+    if time_shifted:
+        trigger_time = float(t0)
+    else:
+        trigger_time = float(params.get("trigger_time", t0 - float(params.get("t0_offset", 2.0))))
     sampler = str(params.get("sampler", "blackjax-smc"))
 
     # Clamp the fit window to where the model is valid in the observer frame
     # (e.g. ShockCooling is only defined to ~3.5 d); otherwise EMLikelihood
     # errors on data points past the model's time array.
-    data_tmin = float(params.get("tmin", 0.1))
-    data_tmax = float(params.get("tmax", 30.0))
-    try:
-        mt = np.asarray(model.times) * (1.0 + float(fixed.get("redshift", 0.0)))
-        data_tmin = max(data_tmin, float(mt.min()))
-        data_tmax = min(data_tmax, float(mt.max()))
-    except Exception:  # noqa: BLE001 — fall back to the requested window
-        pass
+    if time_shifted:
+        t0_lo = float(prior_overrides.get("t0", _DEFAULT_T0_SHIFT_RANGE)[0])
+        raw_tmin = raw_params.get("tmin")
+        data_tmin = (
+            float(raw_tmin) if raw_tmin is not None and str(raw_tmin).strip() != "" else t0_lo - 1.0
+        )
+        raw_tmax = raw_params.get("tmax")
+        explicit_tmax = (
+            float(raw_tmax) if raw_tmax is not None and str(raw_tmax).strip() != "" else None
+        )
+        try:
+            z = float(fixed.get("redshift", 0.0))
+            mt_max = float(np.asarray(model.times).max()) * (1.0 + z)
+            data_tmax = min(explicit_tmax, mt_max) if explicit_tmax is not None else mt_max
+        except Exception:  # noqa: BLE001 — fall back to the requested window
+            data_tmax = explicit_tmax if explicit_tmax is not None else 60.0
+    else:
+        data_tmin = float(params.get("tmin", 0.1))
+        data_tmax = float(params.get("tmax", 30.0))
+        try:
+            mt = np.asarray(model.times) * (1.0 + float(fixed.get("redshift", 0.0)))
+            data_tmin = max(data_tmin, float(mt.min()))
+            data_tmax = min(data_tmax, float(mt.max()))
+        except Exception:  # noqa: BLE001 — fall back to the requested window
+            pass
 
     # Systematic error added in quadrature to each point. Surrogate (kilonova)
     # models want ~0.3 mag for model inadequacy; the analytic/phenomenological
@@ -462,8 +703,11 @@ def run_from_skyportal_inputs(
         "outdir": str(outdir),
     }
     try:
+        mag_cap = min(
+            _MAX_OVERLAY_MAG, (global_mags[1] + 6.0) if global_mags[1] else _MAX_OVERLAY_MAG
+        )
         result["model_lightcurve"] = _fiesta_model_lightcurve(
-            model, posterior, fixed, filters, trigger_time
+            model, posterior, fixed, filters, trigger_time, mag_max=mag_cap
         )
     except Exception as e:  # noqa: BLE001 — overlay data is best-effort
         result["model_lightcurve_error"] = repr(e)

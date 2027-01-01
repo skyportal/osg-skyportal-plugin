@@ -37,23 +37,33 @@ DEFAULTS = {
     "min_texplosion": -60.0,  # tighter than MOSFiT's -500 d default
 }
 
-# SkyPortal ZTF filter -> MOSFiT band letter. Emitting these with instrument
-# "ZTF" makes MOSFiT resolve Palomar/ZTF.{g,r,i} (baked into the image), which
-# avoids both the competing P48/CFH12k filter rule and any network SVO fetch.
+# SkyPortal filter -> MOSFiT (band, instrument) so baked/in-package transmission
+# curves resolve offline without hitting SVO.
 _ZTF_BANDS = {"ztfg": "g", "ztfr": "r", "ztfi": "i"}
+_LSST_BANDS = {f"lsst{b}": b for b in "ugrizy"}
+_PS1_BANDS = {f"ps1{sep}{b}": b for sep in ("::", "__") for b in "grizy"}
+_NON_OPTICAL_SUFFIXES = ("mhz", "ghz", "kev")
 
 
 def _params(payload: dict) -> dict:
     return {**DEFAULTS, **(payload.get("analysis_parameters") or {})}
 
 
+def _is_non_optical(filt: str) -> bool:
+    return str(filt).strip().lower().endswith(_NON_OPTICAL_SUFFIXES)
+
+
 def _band_tags(filt: str) -> tuple[str, str | None, str]:
     """Map a SkyPortal filter to (band, instrument, system) for the OAC entry.
-    ZTF filters get instrument "ZTF" so the baked ZTF transmission curves are
-    used; anything else falls back to its last character as a generic band."""
+    Known surveys (ZTF, LSST, PS1) attach their instrument name so MOSFiT uses
+    bundled transmission curves; others fall back to their last character."""
     key = str(filt).strip().lower()
     if key in _ZTF_BANDS:
         return _ZTF_BANDS[key], "ZTF", "AB"
+    if key in _LSST_BANDS:
+        return _LSST_BANDS[key], "LSST", "AB"
+    if key in _PS1_BANDS:
+        return _PS1_BANDS[key], "PS1", "AB"
     return (key[-1] if key else "r"), None, "AB"
 
 
@@ -80,6 +90,22 @@ def _resolve_redshift(payload: dict) -> float | None:
     except (TypeError, ValueError):
         return None
     return None if value != value else value  # value != value is True only for NaN
+
+
+_DEDUPE_DAYS = 1e-3  # ~86 s: collapse duplicate alert + forced-phot rows
+
+
+def _dedupe_detections(dets: list) -> list:
+    """Collapse near-simultaneous detections in the same filter (alert + fp),
+    keeping the smaller-error measurement."""
+    out: list = []
+    for row in sorted(dets, key=lambda d: (d[1], d[0])):
+        if out and out[-1][1] == row[1] and abs(row[0] - out[-1][0]) <= _DEDUPE_DAYS:
+            if row[6] < out[-1][6]:
+                out[-1] = row
+        else:
+            out.append(row)
+    return sorted(out)
 
 
 def _photometry_rows(payload: dict) -> tuple[list, list, dict]:
@@ -134,7 +160,12 @@ def _photometry_rows(payload: dict) -> tuple[list, list, dict]:
     # needs SNR >= NSIGMA; sub-threshold points become upper limits, not detections.
     for row in table:
         filt, mjd = str(row["filter"]), float(row["mjd"])
+        # Radio/X-ray bands (e.g. askap-943MHz) would otherwise map via their
+        # last character to optical 'z'/'v' and contaminate the fit.
+        if _is_non_optical(filt):
+            continue
         band, inst, syst = _band_tags(filt)
+        band_map.setdefault((band, inst), filt)
         band_map.setdefault(band, filt)
         mag, magerr = row["mag"], row["magerr"]
         if not (np.ma.is_masked(mag) or np.ma.is_masked(magerr)):
@@ -149,7 +180,7 @@ def _photometry_rows(payload: dict) -> tuple[list, list, dict]:
         lim = _limit_mag(row)
         if lim is not None:
             nondets.append((mjd, filt, band, inst, syst, lim))
-    return dets, nondets, band_map
+    return _dedupe_detections(dets), nondets, band_map
 
 
 def _select_upper_limits(dets: list, nondets: list) -> list:
@@ -233,7 +264,7 @@ def _model_lightcurve(entry: dict, band_map: dict) -> dict:
     SkyPortal photometry overlay. Keyed by the original SkyPortal filter name."""
     import numpy as np
 
-    by_band: dict = {}  # mosfit band -> {rounded mjd: [mags across realizations]}
+    by_band: dict = {}  # (band, instrument) -> {rounded mjd: [mags across realizations]}
     for p in entry.get("photometry", []) or []:
         if "realization" not in p or p.get("upperlimit"):
             continue
@@ -246,10 +277,11 @@ def _model_lightcurve(entry: dict, band_map: dict) -> dict:
             continue
         if not (np.isfinite(tf) and np.isfinite(magf)):
             continue
-        by_band.setdefault(band, {}).setdefault(round(tf, 4), []).append(magf)
+        key = (band, p.get("instrument"))
+        by_band.setdefault(key, {}).setdefault(round(tf, 4), []).append(magf)
 
     out: dict = {}
-    for band, tm in by_band.items():
+    for (band, inst), tm in by_band.items():
         rows = []
         for t in sorted(tm):
             a = np.asarray(tm[t], dtype=float)
@@ -261,7 +293,8 @@ def _model_lightcurve(entry: dict, band_map: dict) -> dict:
                     float(np.nanpercentile(a, 84)),
                 ]
             )
-        out[band_map.get(band, band)] = rows
+        label = band_map.get((band, inst)) or band_map.get(band, band)
+        out[label] = rows
     return out
 
 

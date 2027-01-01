@@ -31,7 +31,7 @@ IMAGE_CRDS_PATH = "/opt/crds"
 
 
 def runtime_env(work: Path) -> None:
-    """Writable caches in the sandbox and BLAS pinned to the slot's cores.
+    """Writable caches in the sandbox, and BLAS and Rayon pinned to the slot's cores.
 
     The CVMFS image is read-only and a sandbox may not apply the image's ENV, so
     these are set here too; values already in the environment win.
@@ -44,8 +44,8 @@ def runtime_env(work: Path) -> None:
         os.environ["CRDS_PATH"] = IMAGE_CRDS_PATH
     cpus = os.environ.get("OSG_NUM_CPUS")
     if cpus:
-        for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
-            os.environ.setdefault(name, str(cpus))
+        for name in ("OMP", "OPENBLAS", "MKL", "RAYON"):
+            os.environ.setdefault(f"{name}_NUM_THREADS", str(cpus))
 
 
 def load_inputs(path: Path = Path("inputs.json")) -> dict:

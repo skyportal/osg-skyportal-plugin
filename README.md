@@ -174,25 +174,28 @@ uv run python register_analysis_service.py \
 ### Roman WFI forced photometry
 
 Measures the flux left at the source's position after subtracting earlier Roman images,
-with [roman-phot](https://github.com/boom-astro/sfft-rs/tree/main/phot). In each filter,
+with [roman-phot](https://github.com/boom-astro/skydiff/tree/main/phot). In each filter,
 two exposures of every visit (half a day at most) between `start_date` and `end_date` are
 measured against up to six images from the first 10 days of the position, whatever the dates,
 and the fluxes against each are averaged. If none of those images gives a flux, later ones are
 tried. A visit whose two exposures give no flux, mostly because of bad pixels, is measured
 again with up to four more. Fluxes come out too low when the transient is already in the images
 subtracted; `templates_from` and `templates_to` give their dates. The longest exposures of a visit are used, then those with the source furthest from the
-detector's edge. The worker reads the L2 images from MAST one at a time and needs one
-ordinary CPU slot. Where the transient is bright enough, its position is measured from
-the difference images and the fluxes are taken there.
+detector's edge. The worker measures four filters at a time and downloads the next images
+meanwhile, only the part of each file that it reads. Where the transient is bright enough, its
+position is measured from the difference images and the fluxes are taken there; filters where it
+is too faint use the position from the filter that shows it best.
 
 `results.photometry` holds one point per exposure: `mjd`, `filter`, `flux` and `fluxerr` in
 nJy (`zp` 31.4), the image and templates used, and how far (`zp_offset`, mag) its zero point is
-from the other images' by `zp_stars` shared stars; with 0 stars it was not checked. Exposures
+from the other images' by `zp_stars` shared stars; with 0 stars it was not checked. `ref_flux` is
+the flux at the same place in those templates: for an AGN or a variable star, `ref_flux` + `flux`
+is its brightness, with any light of the host under it. It is null under bad pixels. Exposures
 left out, and why, are listed per filter in `results.bands`. SkyPortal's Roman follow-up API (`ROMANAPI`) starts this service
-and saves the points. A request runs for about 3 minutes in one filter and 10 in every filter, but
+and saves the points. A request runs for about 2 minutes in one filter and 7 in every filter, but
 it can wait hours for a slot, so register the service with a `--timeout` of a day.
 
-The image is published by [boom-astro/sfft-rs](https://github.com/boom-astro/sfft-rs) on every
+The image is published by [boom-astro/skydiff](https://github.com/boom-astro/skydiff) on every
 merge; [`containers/README.md`](containers/README.md) says how to move to a newer one.
 
 ```bash
@@ -202,6 +205,50 @@ uv run python register_analysis_service.py \
     --analysis-type meta_analysis \
     --input-data-types \
     --optional-params-json "$(cat examples/roman_forced_phot_osg_parameters.json)" \
+    --timeout 86400 \
+    --group-ids 1
+```
+
+### ZTF forced photometry
+
+Measures the flux left at the source's position in ZTF's images after subtracting an image from
+before the requested dates, with the same program as for Roman. In each filter, the newest
+`max_images` exposures between `start_date` and `end_date` are measured, each field and quadrant
+with its own image to subtract. That is IPAC's reference if its last exposure is at least 30 days
+older than the first one measured, else the average is taken over five deep, sharp exposures that
+are. The worker downloads 12' cutouts, with two connections because IRSA refuses more from one
+address.
+
+`results.photometry` holds one point per exposure, like Roman's, with the exposure's `programid`
+(1 public, 2 partnership, 3 Caltech) and whether it is `released`. The points of a filter in one
+field and quadrant share the errors of the image subtracted: for a supernova on a bright galaxy,
+they were up to 4 µJy off together. Downloads take about 2 s per exposure, and the measurement
+less than 1 s.
+
+With `stack_days`, the points are weighted means over windows of that many days, by field and
+quadrant, each window starting with an exposure. Up to 60 exposures from at least 30 days before
+the first one measured are measured too. Their mean is taken off, as it holds the errors of the
+image subtracted, and their scatter widens the errors if those are too small. With fewer than 10,
+neither is done and the message says so. On ZTF images of 120 supernovae, stacks of 30 days at
+galaxies without a source scattered by 1.06 times their errors, and by 2.2 times without the
+baseline. They reach about magnitude 21.7 in r (5 sigma), a week 21.5.
+
+Without a login, IRSA only gives released images, about two months after a public exposure. With
+the username and password of an account that sees partnership images, those are measured too. The
+login is taken from the request's inputs (`irsa_username`, `irsa_password`) or from `irsa` in the
+config. The plugin logs in once and drops the password before anything is stored; the job gets
+the session cookies in a file of its own, which is deleted when the job has read it. If IRSA
+refuses the login, the request fails instead of falling back on released images. Do not add the
+login to the form of the service, where SkyPortal would show and store it. SkyPortal must limit
+who sees points that are not `released`; `results.not_released` counts them.
+
+```bash
+uv run python register_analysis_service.py \
+    --name ZTF_FORCED_PHOT_OSG --display "ZTF forced photometry (OSG)" \
+    --listener-url http://<plugin-host>:7100/analysis/ztf_forced_phot_osg \
+    --analysis-type meta_analysis \
+    --input-data-types \
+    --optional-params-json "$(cat examples/ztf_forced_phot_osg_parameters.json)" \
     --timeout 86400 \
     --group-ids 1
 ```
