@@ -92,3 +92,50 @@ def test_photometry_rows_dedupes_alert_and_fp_keeping_smaller_error(tmp_path):
     dets, _, _ = mosfit_bridge._photometry_rows({"photometry": str(csv)})
     assert len(dets) == 1
     assert dets[0][5] == pytest.approx(19.0)
+
+
+def test_band_tags_maps_lsst_and_ps1():
+    for b in "ugrizy":
+        assert mosfit_bridge._band_tags(f"lsst{b}") == (b, "LSST", "AB")
+    assert mosfit_bridge._band_tags("ps1::g") == ("g", "PS1", "AB")
+    assert mosfit_bridge._band_tags("ps1__i") == ("i", "PS1", "AB")
+
+
+def test_photometry_rows_skips_radio_and_separates_ztf_lsst_overlays(tmp_path):
+    """Radio/X-ray bands (askap-943MHz) are skipped, and ZTF + LSST bands sharing
+    a letter ('g') stay separate in model_lightcurve."""
+    import pytest
+
+    pytest.importorskip("astropy")
+    csv = tmp_path / "phot.csv"
+    csv.write_text(
+        "mjd,filter,mag,magerr,flux,fluxerr,limiting_mag\n"
+        "100.0,ztfg,19.0,0.05,1000,50,20.5\n"
+        "101.0,lsstg,19.1,0.05,910,40,24.0\n"
+        "102.0,askap-943MHz,15.0,0.1,1000,50,18.0\n"
+    )
+    dets, _nondets, band_map = mosfit_bridge._photometry_rows({"photometry": str(csv)})
+    assert [d[1] for d in dets] == ["ztfg", "lsstg"]
+    assert band_map[("g", "ZTF")] == "ztfg"
+    assert band_map[("g", "LSST")] == "lsstg"
+
+    entry = {
+        "photometry": [
+            {
+                "realization": "1",
+                "band": "g",
+                "instrument": "ZTF",
+                "time": "100.0",
+                "magnitude": "19.0",
+            },
+            {
+                "realization": "1",
+                "band": "g",
+                "instrument": "LSST",
+                "time": "101.0",
+                "magnitude": "19.1",
+            },
+        ]
+    }
+    curves = mosfit_bridge._model_lightcurve(entry, band_map)
+    assert set(curves) == {"ztfg", "lsstg"}

@@ -18,11 +18,10 @@ from roman_slitless_wrapper import bundle_for_skyportal, load_inputs, upload
 
 
 def runtime_env(work: Path) -> None:
-    """A writable home for astropy, and roman-phot kept to the slot's cores."""
+    """A writable home for astropy."""
     home = work / "home"
     home.mkdir(exist_ok=True)
     os.environ["HOME"] = str(home)
-    os.environ["RAYON_NUM_THREADS"] = os.environ.get("OSG_NUM_CPUS", "1")
 
 
 def run(inputs: dict) -> dict:
@@ -33,7 +32,7 @@ def run(inputs: dict) -> dict:
     return run_from_skyportal_inputs(inputs, work_dir=work)
 
 
-def main() -> int:
+def main(run=run) -> int:
     try:
         bundle = bundle_for_skyportal(run(load_inputs()))
     except Exception as e:  # noqa: BLE001 — every failure becomes a SkyPortal "failure"

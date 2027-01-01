@@ -111,10 +111,10 @@ def _model_registry() -> dict[str, dict]:
             "fit_params": ["f_nickel", "mej", "vej"],
             "fixed": {"temperature_floor": 5000.0, "kappa": 0.07, "kappa_gamma": 0.1},
             "priors": {
-                "t0": None,  # data-anchored (min detection mjd +/- window)
-                "f_nickel": (0.02, 0.4),
+                "t0": None,  # data-anchored (min detection mjd - 30 d .. min detection mjd)
+                "f_nickel": (0.02, 0.9),  # SNe Ia reach f_Ni ~ 0.5-0.8; 0.4 inflated mej
                 "mej": (0.3, 5.0),
-                "vej": (3000.0, 12000.0),
+                "vej": (3000.0, 25000.0),  # SNe Ia and Ic-BL routinely exceed 12000 km/s
             },
         },
         # p0 = initial spin period (ms), bp = dipole field (1e14 G).
@@ -322,7 +322,8 @@ def _prior_bounds(
         elif name == reg["t0_key"] and trigger_time is not None:
             lo, hi = trigger_time - t0_window, trigger_time + t0_window
         elif name == reg["t0_key"] and b is None:
-            lo, hi = min_mjd - 15.0, min_mjd + 10.0
+            # Explosion precedes first detection; 30 d covers post-gap peak discoveries.
+            lo, hi = min_mjd - 30.0, min_mjd
         else:
             lo, hi = b
         bounds[name] = (float(lo), float(hi))
@@ -350,6 +351,24 @@ def _build_source(reg: dict, fixed: dict, medians: dict):
     )
 
 
+def _band_labels(payload: dict) -> dict[str, list[str]]:
+    """Map each redback bandpass name back to the original SkyPortal filter
+    name(s) present in the payload so overlays keep native keys (e.g. ztfi, lsstg)."""
+    from astropy.table import Table
+
+    table = Table.read(payload["photometry"], format="ascii.csv")
+    labels: dict[str, list[str]] = {}
+    for row in table:
+        orig = str(row["filter"])
+        mapped = _band(orig)
+        if mapped not in _SUPPORTED:
+            continue
+        lst = labels.setdefault(mapped, [])
+        if orig not in lst:
+            lst.append(orig)
+    return labels
+
+
 def _model_lightcurve(
     source: str,
     fixed: dict,
@@ -359,6 +378,7 @@ def _model_lightcurve(
     samples: dict | None = None,
     n_samples: int = _CURVE_SAMPLES,
     mag_max: float = _MAX_OVERLAY_MAG,
+    band_labels: dict[str, list[str]] | None = None,
 ) -> dict:
     """Per-filter median + 16/84 apparent-mag curves over ``t_grid_days`` (source
     days from t0), in the overlay shape {filter: [[mjd, med, lo, hi]]}. Draws up
@@ -393,7 +413,7 @@ def _model_lightcurve(
             med = np.nanmedian(A, axis=0)
             lo = np.nanpercentile(A, 16, axis=0)
             hi = np.nanpercentile(A, 84, axis=0)
-            curve[filt] = [
+            pts = [
                 [
                     float(grid[i]),
                     float(med[i]),
@@ -403,6 +423,8 @@ def _model_lightcurve(
                 for i in range(len(grid))
                 if np.isfinite(med[i]) and med[i] <= mag_max
             ]
+            for key in (band_labels or {}).get(filt) or [filt]:
+                curve[key] = pts
         return curve
 
     src = _build_source(reg, fixed, medians)
@@ -410,11 +432,13 @@ def _model_lightcurve(
     for filt in unique_bands:
         mags = np.asarray(src.bandmag({"amplitude": 1.0}, filt, t_grid_days))
         # Drop non-finite / unphysically faint points so the overlay stays clean.
-        curve[filt] = [
+        pts = [
             [float(m), float(mag), float(mag), float(mag)]
             for m, mag in zip(mjd_grid, mags)
             if np.isfinite(mag) and mag <= mag_max
         ]
+        for key in (band_labels or {}).get(filt) or [filt]:
+            curve[key] = pts
     return curve
 
 
@@ -652,15 +676,26 @@ def run_from_skyportal_inputs(
         "log_evidence": log_evidence,
         "log_evidence_error": log_evidence_error,
     }
+    labels = _band_labels(payload)
     mag_cap = min(_MAX_OVERLAY_MAG, (max(mags) + 6.0) if mags else _MAX_OVERLAY_MAG)
     try:
         out["model_lightcurve"] = _model_lightcurve(
-            source, fixed, medians, unique_bands, t_grid, samples=samples, mag_max=mag_cap
+            source,
+            fixed,
+            medians,
+            unique_bands,
+            t_grid,
+            samples=samples,
+            mag_max=mag_cap,
+            band_labels=labels,
         )
     except Exception as e:  # noqa: BLE001 — a fit can succeed even if the overlay fails
         out["model_lightcurve"] = None
         out["message"] += f" (overlay unavailable: {e})"
-    quality_err = _fit_quality_error(samples, times, mags, bands, out.get("model_lightcurve"))
+    fitted_labels = [labels[b][0] for b in bands]
+    quality_err = _fit_quality_error(
+        samples, times, mags, fitted_labels, out.get("model_lightcurve")
+    )
     if quality_err:
         return {
             "status": "failure",
