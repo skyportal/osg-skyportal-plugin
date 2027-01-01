@@ -1,7 +1,12 @@
 """Smoke + contract tests against `main` using fake htcondor + baselayer shims."""
 
 import json
+import shutil
+import stat
+import subprocess
+import sys
 import time
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -646,9 +651,8 @@ def test_submit_desc_is_remote_safe(plugin_cfg, last_submit_desc):
     )
     # Target OSPool Linux/x86_64 (+ x86_64-v3 for the AVX2 torch/jax wheels); don't
     # ship the local executable.
-    assert (
-        last_submit_desc["requirements"]
-        == '(Arch == "X86_64") && (OpSys == "LINUX") && (Microarch >= "x86_64-v3")'
+    assert last_submit_desc["requirements"].startswith(
+        '(Arch == "X86_64") && (OpSys == "LINUX") && (Microarch >= "x86_64-v3") && '
     )
     assert last_submit_desc["transfer_executable"] == "False"
     # The schedd event log violates OSPool's home-dir policy for remote submit.
@@ -1208,8 +1212,34 @@ def test_roman_forced_phot_runs_on_cpus(plugin_cfg, last_submit_desc):
         inputs={**_ROMAN_WPY, "analysis_parameters": {"wrapper": "roman_forced_phot"}},
     )
     assert "request_gpus" not in last_submit_desc
-    assert last_submit_desc["request_memory"] == "2048MB"
+    assert last_submit_desc["request_memory"] == "4096MB"
     assert "roman_forced_phot_bridge.py" in last_submit_desc["transfer_input_files"]
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_a_restarted_job_avoids_its_last_machines_unless_it_needs_a_gpu(
+    plugin_cfg, last_submit_desc, batch
+):
+    def submitted(gpus):
+        item = {
+            "analysis_name": "x",
+            "resource_id": "2026wpy",
+            "callback_url": None,
+            "callback_method": "POST",
+            "inputs": {"analysis_parameters": {"request_gpus": gpus}},
+        }
+        if batch:
+            main.submit_jobs_batch(plugin_cfg, [item])
+        else:
+            main.submit_job(plugin_cfg, **item)
+        return last_submit_desc
+
+    cpu = submitted(0)
+    assert cpu["job_machine_attrs"] == "Machine"
+    assert cpu["job_machine_attrs_history_length"] == "4"
+    for i in (1, 2, 3):
+        assert f"(TARGET.Machine =!= MY.MachineAttrMachine{i})" in cpu["requirements"]
+    assert "MachineAttrMachine" not in submitted(1)["requirements"]
 
 
 @pytest.mark.parametrize("batch", [False, True])
@@ -1232,3 +1262,203 @@ def test_roman_forced_phot_needs_v3_cpus_whatever_the_config(plugin_cfg, last_su
 
     assert '(Microarch >= "x86_64-v3")' in requirements("roman_forced_phot")
     assert "Microarch" not in requirements("roman_slitless")
+
+
+def test_insufficient_data_reason_checks_redshift_for_redback_and_fiesta():
+    phot = (
+        "mjd,filter,mag,magerr,flux,fluxerr,limiting_mag\n"
+        "61370.5,ztfg,18.8,0.05,110,5,20.5\n"
+        "61371.5,ztfr,18.9,0.05,100,5,20.5\n"
+    )
+    redback_no_z = {
+        "resource_id": "ZTF1",
+        "inputs": {
+            "photometry": phot,
+            "redshift": "redshift\n--\n",
+            "analysis_parameters": {"backend": "redback"},
+        },
+    }
+    assert "redshift" in (main._insufficient_data_reason(redback_no_z) or "")
+
+    redback_with_z = {
+        "resource_id": "ZTF1",
+        "inputs": {
+            "photometry": phot,
+            "redshift": "redshift\n0.1\n",
+            "analysis_parameters": {"backend": "redback"},
+        },
+    }
+    assert main._insufficient_data_reason(redback_with_z) is None
+
+    fiesta_req_z = {
+        "resource_id": "ZTF1",
+        "inputs": {
+            "photometry": phot,
+            "redshift": "redshift\n--\n",
+            "analysis_parameters": {"source": "ArnettModel", "require_redshift": True},
+        },
+    }
+    assert "redshift" in (main._insufficient_data_reason(fiesta_req_z) or "")
+
+    # Phenomenological models don't need a redshift even if require_redshift is passed.
+    fiesta_phenom = {
+        "resource_id": "ZTF1",
+        "inputs": {
+            "photometry": phot,
+            "redshift": "redshift\n--\n",
+            "analysis_parameters": {"source": "BazinModel", "require_redshift": True},
+        },
+    }
+    assert main._insufficient_data_reason(fiesta_phenom) is None
+
+
+class TestZtfForcedPhotEndpoint(_AppTestCase):
+    @pytest.fixture(autouse=True)
+    def _setup(self, irsa, monkeypatch, tmp_path, last_submit_desc):
+        self.irsa, self.monkeypatch, self.desc, self.logs = irsa, monkeypatch, last_submit_desc, []
+        self.staging = tmp_path
+        monkeypatch.setitem(_CONFIG_FOR_HTTP, "staging_dir", str(tmp_path))
+        monkeypatch.setattr(main, "log", self.logs.append)
+
+    def _post(self, **inputs):
+        inputs = {"obj": {"ra": 10.0, "dec": 20.0}, **inputs}
+        inputs.setdefault("analysis_parameters", {})["start_date"] = "2026-09-01"
+        body = {"inputs": inputs, "callback_url": "http://cb/x", "callback_method": "POST",
+                "resource_id": "ZTF1"}  # fmt: skip
+        r = self.fetch(
+            "/analysis/ztf_forced_phot_osg",
+            method="POST",
+            body=json.dumps(body),
+            headers={"Authorization": "Bearer secret-test-token"},
+        )
+        if r.code == 200:
+            main._SUBMIT_POOL.submit(lambda: None).result()
+            deadline = time.time() + 5
+            while main._SUBMITTING and time.time() < deadline:
+                time.sleep(0.01)
+        return r
+
+    def _told(self, r) -> str:
+        """Everything this host answered, stored or logged, and what it told the access point."""
+        files = [f"{p.name} {p.read_text()}" for p in self.staging.rglob("*") if p.is_file()]
+        jobs = self.fetch("/jobs").body.decode()
+        return "\n".join([r.body.decode(), *files, *map(str, self.logs), jobs, str(self.desc)])
+
+    def _login(self, password=None):
+        return {
+            "irsa_username": self.irsa.username,
+            "irsa_password": password or self.irsa.password,
+        }
+
+    def test_a_position_without_images_is_refused(self):
+        import ztf_forced_phot_bridge
+
+        r = self._post()
+        assert r.code == 422
+        assert json.loads(r.body)["reason"] == ztf_forced_phot_bridge.NO_IMAGES
+
+    def test_a_request_without_a_login_sends_no_session(self):
+        self.irsa.exposures = [self.irsa.exposure(61300.0)]
+        assert self._post().code == 200
+        assert "ztf_forced_phot_bridge.py" in self.desc["transfer_input_files"]
+        assert "irsa_session" not in self.desc["transfer_input_files"]
+        assert main.JOBS and all(rec.session_file is None for rec in main.JOBS.values())
+
+    def test_only_the_job_gets_the_session_and_nobody_the_password(self):
+        # listed only with a login
+        self.irsa.exposures = [self.irsa.exposure(61300.0, gid=2)]
+        sent, submit = {}, main._commit_submit
+
+        def commit(schedd, sub, spool):
+            path = Path(sub.desc["transfer_input_files"].split(",")[-1])
+            sent.update(
+                cookies=json.loads(path.read_text()), mode=stat.S_IMODE(path.stat().st_mode)
+            )
+            return submit(schedd, sub, spool)
+
+        self.monkeypatch.setattr(main, "_commit_submit", commit)
+        for inputs in (self._login(), {"analysis_parameters": self._login()}):
+            sent.clear()
+            main.JOBS.clear()
+            r = self._post(**inputs)
+            assert r.code == 200, r.body
+            assert sent == {"cookies": {"JOSSO_SESSIONID": self.irsa.session}, "mode": 0o600}
+            told = self._told(r)
+            assert "inputs.json" in told
+            for secret in (self.irsa.username, self.irsa.password, self.irsa.session):
+                assert secret not in told
+
+    def test_a_refused_login_stops_the_request(self):
+        self.irsa.exposures = [self.irsa.exposure(61300.0)]
+        r = self._post(**self._login("wrong-made-up"))
+        assert r.code == 422
+        assert json.loads(r.body)["reason"] == "IRSA refused the username and password"
+        assert not main.JOBS
+        assert "wrong-made-up" not in self._told(r)
+
+    def test_the_configured_login_is_used_without_one_in_the_request(self):
+        self.irsa.exposures = [self.irsa.exposure(61300.0, gid=2)]
+        login = {"username": self.irsa.username, "password": self.irsa.password}
+        self.monkeypatch.setitem(_CONFIG_FOR_HTTP, "irsa", login)
+        assert self._post().code == 200
+        assert "irsa_session.json" in self.desc["transfer_input_files"]
+
+
+@pytest.mark.parametrize("wrapper", ["roman_forced_phot", "ztf_forced_phot"])
+def test_forced_photometry_runs_with_only_the_files_it_ships(tmp_path, wrapper):
+    script, files = main._wrapper_spec(wrapper, Path(main.__file__).parent)
+    for file in files:
+        shutil.copy(file, tmp_path)
+    (tmp_path / "inputs.json").write_text(json.dumps({"analysis_parameters": {}}))
+    run = subprocess.run([sys.executable, script], cwd=tmp_path, capture_output=True)
+    assert json.loads(run.stdout)["message"] == "No source position in the request"
+
+
+@pytest.mark.parametrize("spool", [True, False])
+def test_the_session_is_deleted_once_the_job_has_it(
+    plugin_cfg, fake_queue, monkeypatch, tmp_path, spool
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setitem(plugin_cfg, "staging_dir", str(tmp_path))
+    monkeypatch.setitem(plugin_cfg["htcondor"], "spool", spool)
+    item = {
+        "analysis_name": "ztf_forced_phot_osg",
+        "resource_id": "ZTF1",
+        "callback_url": None,
+        "callback_method": "POST",
+        "inputs": {"analysis_parameters": {"wrapper": "ztf_forced_phot"}},
+        "irsa_session": {"JOSSO_SESSIONID": "made-up-session"},
+    }
+    cid = main.submit_job(plugin_cfg, **item)
+    sessions = list(tmp_path.glob("*/irsa_session.json"))
+    assert len(sessions) == (0 if spool else 1)
+
+    # a restarted plugin knows it from the job's ad
+    main.JOBS.clear()
+    main.rehydrate_jobs(plugin_cfg)
+    fake_queue[-1]["JobStatus"] = 4
+    main.poll_once(plugin_cfg)
+    assert not list(tmp_path.glob("*/irsa_session.json"))
+    # the access point keeps the files of a spooled job while it is in the queue
+    assert any(ad["ClusterId"] == cid for ad in fake_queue) != spool
+
+
+def test_the_session_of_a_job_that_could_not_be_submitted_is_deleted(
+    plugin_cfg, monkeypatch, tmp_path
+):
+    def fail(*a, **k):
+        raise RuntimeError("no schedd")
+
+    monkeypatch.setitem(plugin_cfg, "staging_dir", str(tmp_path))
+    monkeypatch.setattr(main, "_commit_submit", fail)
+    with pytest.raises(RuntimeError):
+        main.submit_job(
+            plugin_cfg,
+            analysis_name="ztf_forced_phot_osg",
+            resource_id="ZTF1",
+            callback_url=None,
+            callback_method="POST",
+            inputs={"analysis_parameters": {"wrapper": "ztf_forced_phot"}},
+            irsa_session={"JOSSO_SESSIONID": "made-up-session"},
+        )
+    assert not list(tmp_path.glob("*/irsa_session.json"))
