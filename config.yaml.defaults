@@ -83,7 +83,7 @@ services:
                     # the GW searches get a frames/gwdatafind scitoken and can read
                     # real strain over OSDF; every other wrapper stays on the default
                     # htcondor AP. Empty `wrappers` = off (all jobs on the default AP).
-                    wrappers: []                # e.g. ["pygrb", "aframe"]
+                    wrappers: []                # e.g. ["pygrb", "aframe", "gw_kn"]
                     collector: null             # the IGWN AP collector host (e.g. ap42...)
                     schedd: null                # the IGWN AP schedd name
                     scitoken_path: null         # IDTOKEN for submitting to that AP
