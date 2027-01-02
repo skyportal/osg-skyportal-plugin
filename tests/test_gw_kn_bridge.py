@@ -495,3 +495,131 @@ def test_real_gwsl_bns_fiducial_search_and_light_travel_delays(tmp_path, monkeyp
     ll_exact = float(gw_like_exact({**pt_base, "t_c": 0.0}))
     assert math.isfinite(ll_search) and ll_search > 100.0
     assert abs(ll_search - ll_exact) < 0.2
+
+
+def test_pack_em_data_and_cached_prewarm_and_batch_reuse(tmp_path):
+    """Verify padded KN likelihood matches EMLikelihood, prewarm avoids IterationLimit,
+    and a second candidate with different sky/photometry/redshift reuses compilation."""
+    np = pytest.importorskip("numpy")
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    fiesta_like = pytest.importorskip("fiesta.inference.likelihood")
+    gwsl_coords = pytest.importorskip("gwsl.coordinates")
+    gwsl_data = pytest.importorskip("gwsl.data")
+    gwsl_det = pytest.importorskip("gwsl.detectors")
+    gwsl_inj = pytest.importorskip("gwsl.injections")
+    gwsl_aligned = pytest.importorskip("gwsl.kernels.aligned")
+    gwsl_prior = pytest.importorskip("gwsl.prior")
+
+    filters = ("ps1::g", "ps1::r")
+    model = gw_kn_bridge._get_surrogate("Bu2026_MLP", filters, None, single_precision=True)
+    t0 = 57982.5285
+    em_data = {
+        "ps1::g": np.array(
+            [[t0 + 1.0, 17.8, 0.1], [t0 + 2.0, 18.9, 0.15], [t0 + 4.0, 21.0, np.inf]]
+        ),
+        "ps1::r": np.array([[t0 + 1.0, 17.5, 0.1], [t0 + 3.0, 19.1, 0.2]]),
+    }
+    with jax.enable_x64(False):
+        kn_like = fiesta_like.EMLikelihood(
+            model, em_data, trigger_time=t0, data_tmin=0.3, data_tmax=10.0, error_budget=0.75
+        )
+        packed = gw_kn_bridge._pack_em_data(
+            em_data, filters, trigger_mjd=t0, tmin=0.3, tmax=10.0, error_budget=0.75
+        )
+        theta = {
+            "luminosity_distance": jnp.float32(42.0),
+            "inclination_EM": jnp.float32(0.4),
+            "redshift": jnp.float32(0.0098),
+            "log10_mej_dyn": jnp.float32(-2.3),
+            "v_ej_dyn": jnp.float32(0.22),
+            "Ye_dyn": jnp.float32(0.25),
+            "log10_mej_wind": jnp.float32(-1.4),
+            "v_ej_wind": jnp.float32(0.08),
+            "Ye_wind": jnp.float32(0.30),
+        }
+        ll_ref = float(kn_like(theta))
+        ll_pad = float(gw_kn_bridge._eval_padded_kn_ll(model, filters, theta, packed))
+    assert abs(ll_ref - ll_pad) < 1e-4
+
+    # Prewarm completes cleanly without IterationLimit and writes cache files.
+    cache_dir = tmp_path / "jax_cache"
+    out_dir = gw_kn_bridge.prewarm_jax_cache(
+        cache_dir, filters=list(filters), n_live=128, n_delete=64, max_iter=50
+    )
+    assert any(out_dir.iterdir())
+
+    # Two distinct candidates reuse the compiled joint + KN + GW samplers (~0 s compile).
+    trigger_gps = 1187008882.43
+    duration = 128.0
+    df = 1.0 / duration
+    f = np.arange(23.0, 1024.0 + 0.5 * df, df)
+    t_start = trigger_gps + 2.0 - duration
+    t_trigger = trigger_gps - t_start
+    detectors = ["H1", "L1", "V1"]
+    pub = gwsl_prior.PUBLISHED["GW170817"]
+    gmst = gwsl_det.sidereal_time(trigger_gps)
+    rng = np.random.default_rng(42)
+    psd, data = {}, {}
+    for det in detectors:
+        fp, sp = gwsl_inj.design_psd(det)
+        psd[det] = 5.0 * np.exp(np.interp(np.log(f), np.log(fp), np.log(sp)))
+        data[det] = (rng.normal(size=f.size) + 1j * rng.normal(size=f.size)) * np.sqrt(
+            psd[det] / (4 * df)
+        )
+    fd = gwsl_data.FrequencyData(f, df, data, psd, t_start)
+    fid = {"M_c": 1.1975, "q": 0.9, "chi_1": 0.0, "chi_2": 0.0, "lambda_1": 0.0, "lambda_2": 0.0}
+
+    compile_times = []
+    for ra_deg, dec_deg, z_val, mag_shift in (
+        (197.45, -23.38, 0.0098, 0.0),
+        (199.1, -21.5, None, 1.2),
+    ):
+        ra, dec = math.radians(ra_deg), math.radians(dec_deg)
+        t_det = {
+            det: float(
+                t_trigger + float(gwsl_det.response(gwsl_det.detector(det), ra, dec, 0.0, gmst)[2])
+            )
+            for det in detectors
+        }
+        gw_like = gwsl_aligned.binned_likelihood(
+            fd,
+            detectors,
+            trigger_gps,
+            20.0,
+            fid,
+            t_det,
+            epsilon=0.3,
+            df_max=4.0,
+            waveform="IMRPhenomD_NRTidalv2",
+        )
+        prior = gwsl_prior.TidalPrior(pub["bounds"], float(pub["lambda_max"]), ra, dec)
+        weights = gwsl_coords.network_weights(fd, detectors)
+        shift = gwsl_coords.linear_free_shift(
+            **gw_like.linear_free, waveform="IMRPhenomD_NRTidalv2", f_ref=20.0
+        )
+        coords = gwsl_coords.SamplingCoordinates(prior, weights, gmst, shift)
+        em_c = {k: v + np.array([0.0, mag_shift, 0.0]) for k, v in em_data.items()}
+        with jax.enable_x64(False):
+            em_p = gw_kn_bridge._pack_em_data(
+                em_c, filters, trigger_mjd=t0, tmin=0.3, tmax=10.0, error_budget=0.75
+            )
+        out = gw_kn_bridge.run_joint_pe(
+            gw_like,
+            coords,
+            kn_like,
+            gw_kn_bridge.DEFAULT_BU2026_EXTRINSIC_PRIORS,
+            fixed_redshift=z_val,
+            n_live=128,
+            n_delete=64,
+            dlogz=1.0,
+            max_iter=50,
+            log=None,
+            _kn_model=model,
+            _kn_source="Bu2026_MLP",
+            _filters=filters,
+            _em_packed=em_p,
+        )
+        compile_times.append((out["joint"].time_compile, out["kn_only"].time_compile))
+    assert compile_times[1][0] < 0.2
+    assert compile_times[1][1] < 0.2

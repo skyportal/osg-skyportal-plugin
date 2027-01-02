@@ -370,10 +370,8 @@ WRAPPER_DEFAULT_IMAGE = {
     "roman_forced_phot": "docker://ghcr.io/boom-astro/skydiff:sha-5621504",
     "ztf_forced_phot": "docker://ghcr.io/boom-astro/skydiff:sha-79d3f2e",
     # Joint GW (gw-speed-limit CUDA) + kilonova (FIESTA Bu2026_MLP) runtime;
-    # see containers/gw-kn-gpu.def (per-request singularity_image overrides).
-    "gw_kn": (
-        "/cvmfs/singularity.opensciencegrid.org/nuclear-multimessenger-astronomy/gw-kn-gpu:latest"
-    ),
+    # built from containers/Dockerfile.gw-kn-gpu (per-request singularity_image overrides).
+    "gw_kn": "/cvmfs/singularity.opensciencegrid.org/skyportal/gw-kn-gpu:latest",
 }
 
 # The GW searches pull whole .gwf frame files (O4 hoft frames are ~1.5 GB each,

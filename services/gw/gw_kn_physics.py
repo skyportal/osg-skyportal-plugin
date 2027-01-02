@@ -108,11 +108,12 @@ def couple_extrinsic(p: dict[str, Any], *, fixed_redshift: float | None = None) 
     d_L = p["d_L"]
     out["luminosity_distance"] = d_L
     out["inclination_EM"] = inclination_gw_to_em(p["iota"])
-    out["redshift"] = (
-        jnp.asarray(fixed_redshift, dtype=jnp.asarray(d_L).dtype)
-        if fixed_redshift is not None
-        else luminosity_distance_to_redshift(d_L)
-    )
+    z_dl = luminosity_distance_to_redshift(d_L)
+    if fixed_redshift is None:
+        out["redshift"] = z_dl
+    else:
+        fz = jnp.asarray(fixed_redshift, dtype=jnp.asarray(d_L).dtype)
+        out["redshift"] = jnp.where(fz > 0.0, fz, z_dl)
     return out
 
 
