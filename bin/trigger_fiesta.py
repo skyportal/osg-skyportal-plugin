@@ -38,7 +38,7 @@ def parse_args():
     p.add_argument("--source", default="Bu2025_MLP", help="NMMA --model")
     p.add_argument("--class", dest="klass", default="fiesta_kn", help="--em-transient-class")
     p.add_argument("--nlive", type=int, default=32)
-    p.add_argument("--wrapper", default="fiesta_wrapper.py")
+    p.add_argument("--wrapper", default="services/lightcurves/fiesta_wrapper.py")
     p.add_argument("--poll-seconds", type=int, default=45)
     p.add_argument("--timeout-seconds", type=int, default=1800)
     return p.parse_args()

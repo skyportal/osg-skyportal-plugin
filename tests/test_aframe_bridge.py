@@ -1,4 +1,4 @@
-import aframe_bridge
+from services.gw import aframe_bridge
 
 
 def test_missing_t_event_fails_before_heavy_imports():

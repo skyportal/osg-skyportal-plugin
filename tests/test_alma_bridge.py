@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 from astropy.io import fits
 
-import alma_bridge
+from services.imaging import alma_bridge
 
 RA, DEC = 201.365063, -43.019113
 LINE_CHANNELS = range(4, 8)

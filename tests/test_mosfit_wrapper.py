@@ -4,8 +4,7 @@ the bridge is monkeypatched (mirrors test_fiesta_wrapper)."""
 import json
 from pathlib import Path
 
-import mosfit_bridge
-import mosfit_wrapper
+from services.lightcurves import mosfit_bridge, mosfit_wrapper
 
 
 def test_run_delegates_to_bridge(monkeypatch):

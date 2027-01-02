@@ -180,7 +180,7 @@ def stage_alert(cfg: dict, inputs: dict, job_dir: Path, log=print) -> list[Path]
         from skyportal.broker_apis.interface import survey_permissions
         from skyportal.models import Broker, Group, Source
 
-        from oracle_staging import _latest_alert
+        from .oracle_staging import _latest_alert
 
         with DBSession() as session:
             broker = session.scalars(

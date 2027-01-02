@@ -1,13 +1,11 @@
 """
-roman-slitless wrapper — runs inside the roman-slitless image on an OSG worker.
+ASTRANet wrapper — runs inside the ASTRANet runtime image on an OSG worker.
 
-Contract (same as alma_wrapper):
+Contract (same as snid_wrapper / ngsf_wrapper):
 - Reads ``inputs.json`` from cwd (staged by HTCondor file transfer).
-- Extracts the source's Roman prism and grism spectra via ``roman_slitless_bridge``
-  (shipped alongside), reading the exposures from MAST.
+- Runs the classification and the novelty stage via ``astranet_bridge`` (shipped per-job).
 - Bundles the result as SkyPortal's analysis-callback JSON
-  ``{status, message, analysis: {results, plots, annotations}}``; one plot per
-  element and visit.
+  ``{status, message, analysis: {results, plots, annotations}}``.
 - Optionally PUTs the bundle to ``$OSDF_OUTPUT_URL``; always writes it to stdout
   so the plugin's poller can scrape it.
 """
@@ -26,38 +24,23 @@ try:
 except ImportError:
     requests = None
 
-# Where the image bakes the CRDS reference tables the extraction reads.
-IMAGE_CRDS_PATH = "/opt/crds"
-
-
-def runtime_env(work: Path) -> None:
-    """Writable caches in the sandbox, and BLAS and Rayon pinned to the slot's cores.
-
-    The CVMFS image is read-only and a sandbox may not apply the image's ENV, so
-    these are set here too; values already in the environment win.
-    """
-    os.environ.setdefault("ROMAN_SLITLESS_CACHE", str(work / "roman_slitless_cache"))
-    os.environ.setdefault("MPLCONFIGDIR", str(work / ".matplotlib"))
-    os.environ.setdefault("XDG_CACHE_HOME", str(work / ".cache"))
-    os.environ.setdefault("MPLBACKEND", "Agg")
-    if "CRDS_PATH" not in os.environ and Path(IMAGE_CRDS_PATH).is_dir():
-        os.environ["CRDS_PATH"] = IMAGE_CRDS_PATH
-    cpus = os.environ.get("OSG_NUM_CPUS")
-    if cpus:
-        for name in ("OMP", "OPENBLAS", "MKL", "RAYON"):
-            os.environ.setdefault(f"{name}_NUM_THREADS", str(cpus))
-
 
 def load_inputs(path: Path = Path("inputs.json")) -> dict:
     return json.loads(path.read_text())
 
 
 def run(inputs: dict) -> dict:
-    runtime_env(Path.cwd())
-    from roman_slitless_bridge import run_from_skyportal_inputs  # shipped per-job
+    try:
+        from .astranet_bridge import run_from_skyportal_inputs
+    except ImportError:
+        from astranet_bridge import run_from_skyportal_inputs  # shipped per-job
 
-    resource_id = inputs.get("resource_id") or (inputs.get("obj") or {}).get("id") or "obj"
-    return run_from_skyportal_inputs(inputs, resource_id=resource_id, work_dir=".")
+    resource_id = (
+        inputs.get("resource_id")
+        or (inputs.get("analysis_parameters") or {}).get("obj_id")
+        or "obj"
+    )
+    return run_from_skyportal_inputs(inputs, resource_id=resource_id)
 
 
 def bundle_for_skyportal(result: dict) -> dict:
@@ -65,14 +48,12 @@ def bundle_for_skyportal(result: dict) -> dict:
     if result.get("status") == "failure":
         return {
             "status": "failure",
-            "message": result.get("message", "roman-slitless extraction failed"),
+            "message": result.get("message", "ASTRANet failed"),
             "analysis": {},
         }
-
     analysis: dict = {}
     if result.get("results") is not None:
         analysis["results"] = {"format": "json", "data": result["results"]}
-
     plots = []
     for path in result.get("plot_files") or []:
         png = Path(path)
@@ -80,12 +61,13 @@ def bundle_for_skyportal(result: dict) -> dict:
             plots.append({"format": "png", "data": base64.b64encode(png.read_bytes()).decode()})
     if plots:
         analysis["plots"] = plots
-
     if result.get("annotations"):
         analysis["annotations"] = result["annotations"]
+    if result.get("classifications"):
+        analysis["classifications"] = result["classifications"]
     return {
         "status": "success",
-        "message": result.get("message", "roman-slitless extraction complete"),
+        "message": result.get("message", "ASTRANet complete"),
         "analysis": analysis,
     }
 
@@ -125,13 +107,11 @@ def main() -> int:
             "analysis": {},
             "_traceback": traceback.format_exc()[-2048:],
         }
-
     print(json.dumps(bundle))
     try:
         upload(bundle)
     except Exception as e:  # noqa: BLE001 — non-fatal; plugin can scrape stdout
         print(f"warning: OSDF upload failed: {e}", file=sys.stderr)
-
     return 0 if bundle["status"] == "success" else 1
 
 

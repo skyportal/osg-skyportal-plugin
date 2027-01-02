@@ -14,7 +14,10 @@ import sys
 import traceback
 from pathlib import Path
 
-from roman_slitless_wrapper import bundle_for_skyportal, load_inputs, upload
+try:
+    from .roman_slitless_wrapper import bundle_for_skyportal, load_inputs, upload
+except ImportError:
+    from roman_slitless_wrapper import bundle_for_skyportal, load_inputs, upload  # shipped per-job
 
 
 def runtime_env(work: Path) -> None:
@@ -27,7 +30,10 @@ def runtime_env(work: Path) -> None:
 def run(inputs: dict) -> dict:
     work = Path.cwd()
     runtime_env(work)
-    from roman_forced_phot_bridge import run_from_skyportal_inputs  # shipped per-job
+    try:
+        from .roman_forced_phot_bridge import run_from_skyportal_inputs
+    except ImportError:
+        from roman_forced_phot_bridge import run_from_skyportal_inputs  # shipped per-job
 
     return run_from_skyportal_inputs(inputs, work_dir=work)
 

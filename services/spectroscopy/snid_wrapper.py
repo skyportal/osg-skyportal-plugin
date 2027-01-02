@@ -1,11 +1,12 @@
 """
-FLARE wrapper — runs inside the FLARE runtime image on an OSG worker.
+SNID-SAGE wrapper — runs inside the SNID-SAGE runtime image on an OSG worker.
 
-Contract (same as snid_wrapper / ngsf_wrapper):
+Contract (same as ngsf_wrapper):
 - Reads ``inputs.json`` from cwd (staged by HTCondor file transfer).
-- Runs the classification via ``flare_bridge`` (shipped alongside this file).
+- Runs a spectral classification via ``snid_bridge`` (shipped alongside this file).
 - Bundles the result as SkyPortal's analysis-callback JSON
-  ``{status, message, analysis: {results, plots, annotations}}``.
+  ``{status, message, analysis: {results, plots, annotations}}``; the
+  annotations carry the best-match type, subtype, redshift and age.
 - Optionally PUTs the bundle to ``$OSDF_OUTPUT_URL``; always writes it to stdout
   so the plugin's poller can scrape it.
 """
@@ -30,13 +31,12 @@ def load_inputs(path: Path = Path("inputs.json")) -> dict:
 
 
 def run(inputs: dict) -> dict:
-    from flare_bridge import run_from_skyportal_inputs  # shipped per-job
+    try:
+        from .snid_bridge import run_from_skyportal_inputs
+    except ImportError:
+        from snid_bridge import run_from_skyportal_inputs  # shipped per-job
 
-    resource_id = (
-        inputs.get("resource_id")
-        or (inputs.get("analysis_parameters") or {}).get("obj_id")
-        or "obj"
-    )
+    resource_id = inputs.get("resource_id", "obj")
     return run_from_skyportal_inputs(inputs, resource_id=resource_id, work_dir=".")
 
 
@@ -45,12 +45,15 @@ def bundle_for_skyportal(result: dict) -> dict:
     if result.get("status") == "failure":
         return {
             "status": "failure",
-            "message": result.get("message", "FLARE failed"),
+            "message": result.get("message", "SNID-SAGE failed"),
             "analysis": {},
         }
+
     analysis: dict = {}
     if result.get("results") is not None:
+        # "json" format: the object itself, not a base64 string.
         analysis["results"] = {"format": "json", "data": result["results"]}
+
     plots = []
     for path in result.get("plot_files") or []:
         png = Path(path)
@@ -58,16 +61,20 @@ def bundle_for_skyportal(result: dict) -> dict:
             plots.append({"format": "png", "data": base64.b64encode(png.read_bytes()).decode()})
     if plots:
         analysis["plots"] = plots
+
     if result.get("annotations"):
         analysis["annotations"] = result["annotations"]
-    if result.get("classifications"):
-        analysis["classifications"] = result["classifications"]
-    # FLARE's forecast of the g and r light curve, in fiesta's per-filter overlay form
-    if result.get("model_lightcurve"):
-        analysis["model_lightcurve"] = result["model_lightcurve"]
+    # Top-level so SkyPortal surfaces it for the spectrum-plot overlay (mirrors
+    # how fiesta emits model_lightcurve).
+    if result.get("model_spectrum"):
+        analysis["model_spectrum"] = result["model_spectrum"]
+    if result.get("model_spectrum_summary"):
+        analysis["model_spectrum_summary"] = result["model_spectrum_summary"]
+    if result.get("model_spectrum_source"):
+        analysis["model_spectrum_source"] = result["model_spectrum_source"]
     return {
         "status": "success",
-        "message": result.get("message", "FLARE complete"),
+        "message": result.get("message", "SNID-SAGE complete"),
         "analysis": analysis,
     }
 
@@ -107,11 +114,13 @@ def main() -> int:
             "analysis": {},
             "_traceback": traceback.format_exc()[-2048:],
         }
+
     print(json.dumps(bundle))
     try:
         upload(bundle)
     except Exception as e:  # noqa: BLE001 — non-fatal; plugin can scrape stdout
         print(f"warning: OSDF upload failed: {e}", file=sys.stderr)
+
     return 0 if bundle["status"] == "success" else 1
 
 

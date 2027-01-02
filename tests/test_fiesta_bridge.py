@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-import fiesta_bridge
+from services.lightcurves import fiesta_bridge
 
 HEADER = "mjd,filter,mag,magerr,flux,fluxerr,limiting_mag"
 

@@ -1,18 +1,17 @@
 """
-ASTRANet wrapper — runs inside the ASTRANet runtime image on an OSG worker.
+FLEET wrapper — runs inside the FLEET runtime image on an OSG worker.
 
-Contract (same as snid_wrapper / ngsf_wrapper):
+Contract (same as oracle_wrapper / flare_wrapper):
 - Reads ``inputs.json`` from cwd (staged by HTCondor file transfer).
-- Runs the classification and the novelty stage via ``astranet_bridge`` (shipped per-job).
+- Runs the classification via ``fleet_bridge`` (shipped alongside this file).
 - Bundles the result as SkyPortal's analysis-callback JSON
-  ``{status, message, analysis: {results, plots, annotations}}``.
+  ``{status, message, analysis: {results, classifications, annotations}}``.
 - Optionally PUTs the bundle to ``$OSDF_OUTPUT_URL``; always writes it to stdout
   so the plugin's poller can scrape it.
 """
 
 from __future__ import annotations
 
-import base64
 import json
 import os
 import sys
@@ -25,19 +24,45 @@ except ImportError:
     requests = None
 
 
+def _configure_dustmaps() -> None:
+    """Point dustmaps at the SFD maps baked into the FLEET image.
+
+    This dustmaps build ignores DUSTMAPS_DATA_DIR and reads its data directory from a
+    JSON config named by DUSTMAPS_CONFIG_FNAME (default ~/.dustmapsrc). OSPool runs the
+    container with a cleaned env and a non-root HOME, so nothing points dustmaps at the
+    maps (``/opt/dustmaps/sfd``) and it falls back to its empty package dir. Write a
+    config and point it there, before fleet imports dustmaps."""
+    if os.environ.get("DUSTMAPS_CONFIG_FNAME"):
+        return
+    rc = Path.cwd() / ".dustmapsrc.json"
+    try:
+        rc.write_text(
+            json.dumps({"data_dir": os.environ.get("DUSTMAPS_DATA_DIR", "/opt/dustmaps")})
+        )
+        os.environ["DUSTMAPS_CONFIG_FNAME"] = str(rc)
+    except OSError:
+        pass
+
+
+_configure_dustmaps()
+
+
 def load_inputs(path: Path = Path("inputs.json")) -> dict:
     return json.loads(path.read_text())
 
 
 def run(inputs: dict) -> dict:
-    from astranet_bridge import run_from_skyportal_inputs  # shipped per-job
+    try:
+        from .fleet_bridge import run_from_skyportal_inputs
+    except ImportError:
+        from fleet_bridge import run_from_skyportal_inputs  # shipped per-job
 
     resource_id = (
         inputs.get("resource_id")
         or (inputs.get("analysis_parameters") or {}).get("obj_id")
         or "obj"
     )
-    return run_from_skyportal_inputs(inputs, resource_id=resource_id)
+    return run_from_skyportal_inputs(inputs, resource_id=resource_id, work_dir=".")
 
 
 def bundle_for_skyportal(result: dict) -> dict:
@@ -45,26 +70,19 @@ def bundle_for_skyportal(result: dict) -> dict:
     if result.get("status") == "failure":
         return {
             "status": "failure",
-            "message": result.get("message", "ASTRANet failed"),
+            "message": result.get("message", "FLEET failed"),
             "analysis": {},
         }
     analysis: dict = {}
     if result.get("results") is not None:
         analysis["results"] = {"format": "json", "data": result["results"]}
-    plots = []
-    for path in result.get("plot_files") or []:
-        png = Path(path)
-        if png.exists():
-            plots.append({"format": "png", "data": base64.b64encode(png.read_bytes()).decode()})
-    if plots:
-        analysis["plots"] = plots
     if result.get("annotations"):
         analysis["annotations"] = result["annotations"]
     if result.get("classifications"):
         analysis["classifications"] = result["classifications"]
     return {
         "status": "success",
-        "message": result.get("message", "ASTRANet complete"),
+        "message": result.get("message", "FLEET complete"),
         "analysis": analysis,
     }
 

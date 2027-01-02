@@ -1,19 +1,17 @@
 """
-SNID-SAGE wrapper — runs inside the SNID-SAGE runtime image on an OSG worker.
+jax-snana wrapper — runs inside the jax-snana runtime image on an OSG worker.
 
-Contract (same as ngsf_wrapper):
+Contract (same as fiesta_wrapper / fleet_wrapper):
 - Reads ``inputs.json`` from cwd (staged by HTCondor file transfer).
-- Runs a spectral classification via ``snid_bridge`` (shipped alongside this file).
+- Fits the light curve via ``jax_snana_bridge`` (shipped alongside this file).
 - Bundles the result as SkyPortal's analysis-callback JSON
-  ``{status, message, analysis: {results, plots, annotations}}``; the
-  annotations carry the best-match type, subtype, redshift and age.
+  ``{status, message, analysis: {results, model_lightcurve, model_name}}``.
 - Optionally PUTs the bundle to ``$OSDF_OUTPUT_URL``; always writes it to stdout
   so the plugin's poller can scrape it.
 """
 
 from __future__ import annotations
 
-import base64
 import json
 import os
 import sys
@@ -31,9 +29,16 @@ def load_inputs(path: Path = Path("inputs.json")) -> dict:
 
 
 def run(inputs: dict) -> dict:
-    from snid_bridge import run_from_skyportal_inputs  # shipped per-job
+    try:
+        from .jax_snana_bridge import run_from_skyportal_inputs
+    except ImportError:
+        from jax_snana_bridge import run_from_skyportal_inputs  # shipped per-job
 
-    resource_id = inputs.get("resource_id", "obj")
+    resource_id = (
+        inputs.get("resource_id")
+        or (inputs.get("analysis_parameters") or {}).get("obj_id")
+        or "obj"
+    )
     return run_from_skyportal_inputs(inputs, resource_id=resource_id, work_dir=".")
 
 
@@ -42,36 +47,21 @@ def bundle_for_skyportal(result: dict) -> dict:
     if result.get("status") == "failure":
         return {
             "status": "failure",
-            "message": result.get("message", "SNID-SAGE failed"),
+            "message": result.get("message", "jax-snana fit failed"),
             "analysis": {},
         }
-
-    analysis: dict = {}
-    if result.get("results") is not None:
-        # "json" format: the object itself, not a base64 string.
-        analysis["results"] = {"format": "json", "data": result["results"]}
-
-    plots = []
-    for path in result.get("plot_files") or []:
-        png = Path(path)
-        if png.exists():
-            plots.append({"format": "png", "data": base64.b64encode(png.read_bytes()).decode()})
-    if plots:
-        analysis["plots"] = plots
-
-    if result.get("annotations"):
-        analysis["annotations"] = result["annotations"]
-    # Top-level so SkyPortal surfaces it for the spectrum-plot overlay (mirrors
-    # how fiesta emits model_lightcurve).
-    if result.get("model_spectrum"):
-        analysis["model_spectrum"] = result["model_spectrum"]
-    if result.get("model_spectrum_summary"):
-        analysis["model_spectrum_summary"] = result["model_spectrum_summary"]
-    if result.get("model_spectrum_source"):
-        analysis["model_spectrum_source"] = result["model_spectrum_source"]
+    analysis: dict = {"results": {"format": "json", "data": result.get("results", {})}}
+    if result.get("source"):
+        analysis["model_name"] = result["source"]  # label the overlay by the fitted model
+    if result.get("model_lightcurve"):
+        analysis["model_lightcurve"] = result["model_lightcurve"]
+    if result.get("posterior_samples"):
+        analysis["posterior_samples"] = result["posterior_samples"]  # SkyPortal corner plot
+    if result.get("n_detections") is not None:
+        analysis["n_detections"] = result["n_detections"]
     return {
         "status": "success",
-        "message": result.get("message", "SNID-SAGE complete"),
+        "message": result.get("message", "jax-snana fit complete"),
         "analysis": analysis,
     }
 
@@ -92,8 +82,8 @@ def upload(bundle: dict) -> bool:
     if requests is None:
         print("warning: requests unavailable; skipping OSDF upload", file=sys.stderr)
         return False
-    token = _bearer()
     headers = {"Content-Type": "application/json"}
+    token = _bearer()
     if token:
         headers["Authorization"] = f"Bearer {token}"
     r = requests.put(output_url, data=json.dumps(bundle), headers=headers, timeout=300)
@@ -111,13 +101,11 @@ def main() -> int:
             "analysis": {},
             "_traceback": traceback.format_exc()[-2048:],
         }
-
     print(json.dumps(bundle))
     try:
         upload(bundle)
     except Exception as e:  # noqa: BLE001 — non-fatal; plugin can scrape stdout
         print(f"warning: OSDF upload failed: {e}", file=sys.stderr)
-
     return 0 if bundle["status"] == "success" else 1
 
 

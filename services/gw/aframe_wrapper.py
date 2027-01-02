@@ -1,17 +1,19 @@
 """
-Oracle wrapper — runs inside the ORACLE runtime image on an OSG worker.
+aframe wrapper — runs inside the ml4gw runtime image on an OSG worker.
 
-Contract (same as flare_wrapper / snid_wrapper):
+Contract (same as periodfind_wrapper):
 - Reads ``inputs.json`` from cwd (staged by HTCondor file transfer).
-- Runs the classification via ``oracle_bridge`` (shipped alongside this file).
+- Runs a targeted GW search via ``aframe_bridge`` (shipped alongside this file).
 - Bundles the result as SkyPortal's analysis-callback JSON
-  ``{status, message, analysis: {results, classifications, annotations}}``.
+  ``{status, message, analysis: {results, plots, annotations}}``. The
+  ``annotations`` carry the aframe detection statistic and FAR.
 - Optionally PUTs the bundle to ``$OSDF_OUTPUT_URL``; always writes it to stdout
   so the plugin's poller can scrape it.
 """
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import sys
@@ -29,14 +31,13 @@ def load_inputs(path: Path = Path("inputs.json")) -> dict:
 
 
 def run(inputs: dict) -> dict:
-    from oracle_bridge import run_from_skyportal_inputs  # shipped per-job
+    try:
+        from .aframe_bridge import run_from_skyportal_inputs
+    except ImportError:
+        from aframe_bridge import run_from_skyportal_inputs  # shipped per-job
 
-    resource_id = (
-        inputs.get("resource_id")
-        or (inputs.get("analysis_parameters") or {}).get("obj_id")
-        or "obj"
-    )
-    return run_from_skyportal_inputs(inputs, resource_id=resource_id, work_dir=".")
+    resource_id = inputs.get("resource_id", "obj")
+    return run_from_skyportal_inputs(inputs, resource_id=resource_id)
 
 
 def bundle_for_skyportal(result: dict) -> dict:
@@ -44,19 +45,24 @@ def bundle_for_skyportal(result: dict) -> dict:
     if result.get("status") == "failure":
         return {
             "status": "failure",
-            "message": result.get("message", "ORACLE failed"),
+            "message": result.get("message", "aframe failed"),
             "analysis": {},
         }
+
     analysis: dict = {}
     if result.get("results") is not None:
+        # "json" format: the object itself, not a base64 string.
         analysis["results"] = {"format": "json", "data": result["results"]}
+    plot_file = result.get("plot_file")
+    if plot_file and Path(plot_file).exists():
+        analysis["plots"] = [
+            {"format": "png", "data": base64.b64encode(Path(plot_file).read_bytes()).decode()}
+        ]
     if result.get("annotations"):
         analysis["annotations"] = result["annotations"]
-    if result.get("classifications"):
-        analysis["classifications"] = result["classifications"]
     return {
         "status": "success",
-        "message": result.get("message", "ORACLE complete"),
+        "message": result.get("message", "aframe search complete"),
         "analysis": analysis,
     }
 
@@ -96,11 +102,13 @@ def main() -> int:
             "analysis": {},
             "_traceback": traceback.format_exc()[-2048:],
         }
+
     print(json.dumps(bundle))
     try:
         upload(bundle)
     except Exception as e:  # noqa: BLE001 — non-fatal; plugin can scrape stdout
         print(f"warning: OSDF upload failed: {e}", file=sys.stderr)
+
     return 0 if bundle["status"] == "success" else 1
 
 

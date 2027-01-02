@@ -4,7 +4,7 @@ validated against the real package separately."""
 
 import pytest
 
-import jax_snana_bridge as jb
+from services.lightcurves import jax_snana_bridge as jb
 
 
 def _csv(rows, header="mjd,filter,flux,fluxerr,zp,magsys"):

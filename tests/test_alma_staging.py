@@ -4,7 +4,7 @@ The download itself needs the archive, so these cover the decisions around it â€
 datalink rows are shaped exactly as ALMA returns them.
 """
 
-import alma_staging
+from services.imaging import alma_staging
 
 # One dataset's datalink rows, sizes as the archive reports them.
 DATALINK = [

@@ -4,7 +4,7 @@ point dustmaps (via DUSTMAPS_CONFIG_FNAME) at the SFD maps baked into the image.
 import json
 import os
 
-import fleet_wrapper
+from services.classifiers import fleet_wrapper
 
 
 def test_configure_dustmaps_writes_config_and_sets_env(tmp_path, monkeypatch):

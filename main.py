@@ -406,58 +406,114 @@ WRAPPER_DEFAULT_RESOURCES = {
     },
 }
 
-# wrapper -> (entrypoint, extra bridge/helper basenames). The single runtime
-# dispatch shared by the single-submit and batch paths so they can't drift (a
-# missing branch here silently ran flare in the fiesta wrapper). "" falls back
-# to the fiesta/redback runtime.
+# wrapper -> (entrypoint, extra bridge/helper repo-relative paths). The single
+# runtime dispatch shared by the single-submit and batch paths so they can't
+# drift (a missing branch here silently ran flare in the fiesta wrapper). ""
+# falls back to the fiesta/redback runtime.
 WRAPPER_FILES = {
-    "periodfind": ("periodfind_wrapper.py", ["periodfind_bridge.py"]),
-    "mosfit": ("mosfit_wrapper.py", ["mosfit_bridge.py"]),
-    "pygrb": ("pygrb_wrapper.py", ["pygrb_bridge.py", "igwn_strain.py"]),
-    "ngsf": ("ngsf_wrapper.py", ["ngsf_bridge.py"]),
-    "snid": ("snid_wrapper.py", ["snid_bridge.py"]),
-    "alma": ("alma_wrapper.py", ["alma_bridge.py"]),
-    "aframe": ("aframe_wrapper.py", ["aframe_bridge.py", "igwn_strain.py"]),
-    "flare": ("flare_wrapper.py", ["flare_bridge.py"]),
-    "oracle": ("oracle_wrapper.py", ["oracle_bridge.py"]),
-    "fleet": ("fleet_wrapper.py", ["fleet_bridge.py"]),
-    "jax_snana": ("jax_snana_wrapper.py", ["jax_snana_bridge.py"]),
-    "astranet": ("astranet_wrapper.py", ["astranet_bridge.py"]),
+    "periodfind": (
+        "services/lightcurves/periodfind_wrapper.py",
+        ["services/lightcurves/periodfind_bridge.py"],
+    ),
+    "mosfit": (
+        "services/lightcurves/mosfit_wrapper.py",
+        ["services/lightcurves/mosfit_bridge.py"],
+    ),
+    "pygrb": (
+        "services/gw/pygrb_wrapper.py",
+        ["services/gw/pygrb_bridge.py", "services/gw/igwn_strain.py"],
+    ),
+    "ngsf": (
+        "services/spectroscopy/ngsf_wrapper.py",
+        ["services/spectroscopy/ngsf_bridge.py"],
+    ),
+    "snid": (
+        "services/spectroscopy/snid_wrapper.py",
+        ["services/spectroscopy/snid_bridge.py"],
+    ),
+    "alma": (
+        "services/imaging/alma_wrapper.py",
+        ["services/imaging/alma_bridge.py"],
+    ),
+    "aframe": (
+        "services/gw/aframe_wrapper.py",
+        ["services/gw/aframe_bridge.py", "services/gw/igwn_strain.py"],
+    ),
+    "flare": (
+        "services/classifiers/flare_wrapper.py",
+        ["services/classifiers/flare_bridge.py"],
+    ),
+    "oracle": (
+        "services/classifiers/oracle_wrapper.py",
+        ["services/classifiers/oracle_bridge.py"],
+    ),
+    "fleet": (
+        "services/classifiers/fleet_wrapper.py",
+        ["services/classifiers/fleet_bridge.py"],
+    ),
+    "jax_snana": (
+        "services/lightcurves/jax_snana_wrapper.py",
+        ["services/lightcurves/jax_snana_bridge.py"],
+    ),
+    "astranet": (
+        "services/spectroscopy/astranet_wrapper.py",
+        ["services/spectroscopy/astranet_bridge.py"],
+    ),
     # redback-jax reuses the shared fiesta JAX wrapper (backend=redback picks the
     # bridge) but is its own named wrapper so it gets its own CVMFS image + GPU
     # resources; ships only the redback bridge (the redback-jax image has no fiesta).
-    "redback": ("fiesta_wrapper.py", ["redback_bridge.py"]),
-    "survey_sim": ("survey_sim_wrapper.py", ["survey_sim_bridge.py"]),
-    "roman_slitless": ("roman_slitless_wrapper.py", ["roman_slitless_bridge.py"]),
+    "redback": (
+        "services/lightcurves/fiesta_wrapper.py",
+        ["services/lightcurves/redback_bridge.py"],
+    ),
+    "survey_sim": (
+        "services/surveys/survey_sim_wrapper.py",
+        ["services/surveys/survey_sim_bridge.py"],
+    ),
+    "roman_slitless": (
+        "services/imaging/roman_slitless_wrapper.py",
+        ["services/imaging/roman_slitless_bridge.py"],
+    ),
     "roman_forced_phot": (
-        "roman_forced_phot_wrapper.py",
-        ["roman_forced_phot_bridge.py", "roman_slitless_bridge.py", "roman_slitless_wrapper.py"],
+        "services/imaging/roman_forced_phot_wrapper.py",
+        [
+            "services/imaging/roman_forced_phot_bridge.py",
+            "services/imaging/roman_slitless_bridge.py",
+            "services/imaging/roman_slitless_wrapper.py",
+        ],
     ),
     "ztf_forced_phot": (
-        "ztf_forced_phot_wrapper.py",
+        "services/imaging/ztf_forced_phot_wrapper.py",
         [
-            "ztf_forced_phot_bridge.py",
-            "roman_forced_phot_wrapper.py",
-            "roman_forced_phot_bridge.py",
-            "roman_slitless_bridge.py",
-            "roman_slitless_wrapper.py",
+            "services/imaging/ztf_forced_phot_bridge.py",
+            "services/imaging/roman_forced_phot_wrapper.py",
+            "services/imaging/roman_forced_phot_bridge.py",
+            "services/imaging/roman_slitless_bridge.py",
+            "services/imaging/roman_slitless_wrapper.py",
         ],
     ),
 }
-_FIESTA_FILES = ("fiesta_wrapper.py", ["fiesta_bridge.py", "redback_bridge.py"])
+_FIESTA_FILES = (
+    "services/lightcurves/fiesta_wrapper.py",
+    ["services/lightcurves/fiesta_bridge.py", "services/lightcurves/redback_bridge.py"],
+)
 
 
 def _wrapper_spec(wrapper: str, plugin_dir: Path) -> tuple[str, list]:
     """(wrapper_name, resolved wrapper_files) for a wrapper. GW searches also get
-    a static pelican shipped for images lacking an OSDF client (buoy)."""
-    wrapper_name, extras = WRAPPER_FILES.get(wrapper, _FIESTA_FILES)
-    names = [wrapper_name, *extras]
+    a static pelican shipped for images lacking an OSDF client (buoy).
+
+    HTCondor flattens transferred files to basenames in the worker's cwd, so
+    wrapper_name is always a bare filename while wrapper_files are submit-host paths.
+    """
+    entry, extras = WRAPPER_FILES.get(wrapper, _FIESTA_FILES)
+    names = [entry, *extras]
     wrapper_files = [(plugin_dir / n).resolve() for n in names]
     if wrapper in ("pygrb", "aframe"):
         pelican_bin = (plugin_dir / "pelican").resolve()
         if pelican_bin.exists():
             wrapper_files.append(pelican_bin)
-    return wrapper_name, wrapper_files
+    return Path(entry).name, wrapper_files
 
 
 def alma_job_sizing(staged_bytes: int, params: dict, defaults: dict) -> dict:
@@ -493,7 +549,7 @@ def _lookup_obj_ebv(resource_id: str | None) -> float | None:
         from baselayer.app.models import DBSession
         from skyportal.models import Obj
 
-        from fleet_staging import _ensure_db
+        from services.classifiers.fleet_staging import _ensure_db
 
         _ensure_db()
         with DBSession() as session:
@@ -599,7 +655,7 @@ def _stage_wrapper_job(
     # assumed to reach the archive. Only the delivered products travel, which is
     # tens of MB rather than the raw ASDM's hundreds.
     if wrapper == "alma":
-        import alma_staging
+        from services.imaging import alma_staging
 
         alma_cfg = cfg.get("alma") or {}
         max_datasets = params.get(
@@ -637,7 +693,7 @@ def _stage_wrapper_job(
     # local paths or OSDF/HTTPS URLs (fetched here), so the files need not live in
     # the repo or the pod.
     if wrapper == "aframe":
-        import aframe_staging
+        from services.gw import aframe_staging
 
         read_token = (cfg.get("osdf") or {}).get("read_token_path")
         transfer += [
@@ -650,14 +706,14 @@ def _stage_wrapper_job(
     # oracle runs the full omni model, which needs the reference cutout on the
     # worker; fetch it from BOOM here (the worker can't reach it). Non-fatal.
     if wrapper == "oracle":
-        import oracle_staging
+        from services.classifiers import oracle_staging
 
         transfer += [str(p) for p in oracle_staging.stage_cutout(cfg, inputs, job_dir, log=log)]
 
     # fleet classifies offline from staged host-galaxy data; fetch it from BOOM
     # here (the worker can't reach the archives FLEET would query). Non-fatal.
     if wrapper == "fleet":
-        import fleet_staging
+        from services.classifiers import fleet_staging
 
         transfer += [str(p) for p in fleet_staging.stage_host(cfg, inputs, job_dir, log=log)]
 
@@ -666,14 +722,14 @@ def _stage_wrapper_job(
     # flare.use_boom_context), and the BOOM record for the rare-class score (opt-in
     # via flare.use_boom_rare). Non-fatal; absent -> live fetch, no rare score.
     if wrapper == "flare":
-        import flare_staging
+        from services.classifiers import flare_staging
 
         transfer += [str(p) for p in flare_staging.stage(cfg, inputs, job_dir, log=log)]
 
     # survey_sim: stage SkyPortal localization skymap (rasterized) and observations
     # when triggered on a GCN event or observation plan. Non-fatal.
     if wrapper == "survey_sim":
-        import survey_sim_staging
+        from services.surveys import survey_sim_staging
 
         transfer += [str(p) for p in survey_sim_staging.stage(cfg, inputs, job_dir, log=log)]
 
@@ -810,7 +866,7 @@ def _apply_igwn_ap(submit_desc: dict, params: dict, defaults: dict) -> None:
 
 def _write_session(cfg: dict, cluster_uuid: str, cookies: dict[str, str]) -> str:
     """Store a session in the job's folder, readable by this user only."""
-    from ztf_forced_phot_bridge import SESSION_FILE
+    from services.imaging.ztf_forced_phot_bridge import SESSION_FILE
 
     path = Path(cfg.get("staging_dir", "staging")).resolve() / cluster_uuid / SESSION_FILE
     with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
@@ -1078,25 +1134,25 @@ def submit_jobs_batch(cfg: dict, items: list[dict]) -> list[tuple[int, int]]:
         # nothing was staged.
         extra_files = ""
         if wrapper == "oracle":
-            import oracle_staging
+            from services.classifiers import oracle_staging
 
             staged = oracle_staging.stage_cutout(cfg, it.get("inputs") or {}, job_dir, log=log)
             if staged:
                 extra_files = "".join("," + str(p) for p in staged)
         elif wrapper == "fleet":
-            import fleet_staging
+            from services.classifiers import fleet_staging
 
             staged = fleet_staging.stage_host(cfg, it.get("inputs") or {}, job_dir, log=log)
             if staged:
                 extra_files = "".join("," + str(p) for p in staged)
         elif wrapper == "flare":
-            import flare_staging
+            from services.classifiers import flare_staging
 
             staged = flare_staging.stage(cfg, it.get("inputs") or {}, job_dir, log=log)
             if staged:
                 extra_files = "".join("," + str(p) for p in staged)
         elif wrapper == "survey_sim":
-            import survey_sim_staging
+            from services.surveys import survey_sim_staging
 
             staged = survey_sim_staging.stage(cfg, it.get("inputs") or {}, job_dir, log=log)
             if staged:
@@ -1221,40 +1277,40 @@ def _insufficient_data_reason(item: dict) -> str | None:
     wrapper = _wrapper_of(item)
     try:
         if wrapper == "fleet":
-            import fleet_bridge
+            from services.classifiers import fleet_bridge
 
             return fleet_bridge.unclassifiable_reason(inputs)
         if wrapper == "periodfind":
-            import periodfind_bridge
+            from services.lightcurves import periodfind_bridge
 
             return periodfind_bridge.insufficient_data_reason(inputs)
         if wrapper == "jax_snana":
-            import jax_snana_bridge
+            from services.lightcurves import jax_snana_bridge
 
             return jax_snana_bridge.insufficient_data_reason(inputs)
         if wrapper == "survey_sim":
-            import survey_sim_bridge
+            from services.surveys import survey_sim_bridge
 
             return survey_sim_bridge.insufficient_data_reason(inputs)
         if wrapper == "roman_slitless":
-            import roman_slitless_bridge
+            from services.imaging import roman_slitless_bridge
 
             # One MAST query, bounded so a slow archive can't hold the request.
             return roman_slitless_bridge.insufficient_data_reason(inputs, timeout=10)
         if wrapper == "roman_forced_phot":
-            import roman_forced_phot_bridge
+            from services.imaging import roman_forced_phot_bridge
 
             # The search takes about 10 s, and SkyPortal waits 30 s for the answer.
             return roman_forced_phot_bridge.insufficient_data_reason(inputs, timeout=20)
         if wrapper == "ztf_forced_phot":
-            import ztf_forced_phot_bridge
+            from services.imaging import ztf_forced_phot_bridge
 
             # With up to 8 s for the login, within the 30 s that SkyPortal waits.
             return ztf_forced_phot_bridge.insufficient_data_reason(
                 inputs, item.get("irsa_session"), timeout=18
             )
         if wrapper == "flare":
-            import flare_bridge
+            from services.classifiers import flare_bridge
 
             try:
                 flare_bridge.photometry_rows(inputs)
@@ -1262,7 +1318,7 @@ def _insufficient_data_reason(item: dict) -> str | None:
                 return str(e)
             return None
         if wrapper == "oracle":
-            import oracle_bridge
+            from services.classifiers import oracle_bridge
 
             # The BOOM light curve staged at submit only exists for ZTF objects.
             resource_id = str(item.get("resource_id") or "")
@@ -1278,11 +1334,11 @@ def _insufficient_data_reason(item: dict) -> str | None:
         if wrapper in ("", "redback", "mosfit"):
             backend = wrapper or str(params.get("backend", "fiesta")).strip().lower()
             if backend == "mosfit":
-                import mosfit_bridge as bridge
+                from services.lightcurves import mosfit_bridge as bridge
             elif backend == "redback":
-                import redback_bridge as bridge
+                from services.lightcurves import redback_bridge as bridge
             else:
-                import fiesta_bridge as bridge
+                from services.lightcurves import fiesta_bridge as bridge
             n = bridge.count_detections(inputs)
             if n < 2:
                 return f"Not enough detections to fit (need at least 2, have {n})."
@@ -1315,7 +1371,7 @@ def _insufficient_data_reason(item: dict) -> str | None:
 def _log_in_to_irsa(cfg: dict, item: dict) -> str | None:
     """Take the IRSA login out of a request, leaving a session if it is for ZTF images.
     Returns why IRSA gave none, or None."""
-    import ztf_forced_phot_bridge as bridge
+    from services.imaging import ztf_forced_phot_bridge as bridge
 
     if not isinstance(item["inputs"], dict):
         return None

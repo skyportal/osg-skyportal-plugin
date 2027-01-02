@@ -11,7 +11,7 @@ import json
 
 import pytest
 
-import ngsf_bridge
+from services.spectroscopy import ngsf_bridge
 
 
 def _csv(rows, columns):

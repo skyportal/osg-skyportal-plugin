@@ -1,19 +1,17 @@
 """
-periodfind wrapper — runs inside the periodfind runtime image on an OSG worker.
+Oracle wrapper — runs inside the ORACLE runtime image on an OSG worker.
 
-Contract (same as fiesta_wrapper):
+Contract (same as flare_wrapper / snid_wrapper):
 - Reads ``inputs.json`` from cwd (staged by HTCondor file transfer).
-- Runs a period search via ``periodfind_bridge`` (shipped alongside this file).
+- Runs the classification via ``oracle_bridge`` (shipped alongside this file).
 - Bundles the result as SkyPortal's analysis-callback JSON
-  ``{status, message, analysis: {results, plots, annotations}}``. The
-  ``annotations`` carry the ``period`` (in days) so the source page can fold.
+  ``{status, message, analysis: {results, classifications, annotations}}``.
 - Optionally PUTs the bundle to ``$OSDF_OUTPUT_URL``; always writes it to stdout
   so the plugin's poller can scrape it.
 """
 
 from __future__ import annotations
 
-import base64
 import json
 import os
 import sys
@@ -30,24 +28,18 @@ def load_inputs(path: Path = Path("inputs.json")) -> dict:
     return json.loads(path.read_text())
 
 
-def _materialize_inputs(inputs: dict) -> dict:
-    """SkyPortal sends photometry as CSV content; the bridge reads it via
-    astropy either as a path or inline. Write inline CSV to a file so a large
-    payload isn't re-parsed from memory each call."""
-    val = inputs.get("photometry")
-    if isinstance(val, str) and "\n" in val:
-        path = Path("photometry.csv")
-        path.write_text(val)
-        inputs["photometry"] = str(path)
-    return inputs
-
-
 def run(inputs: dict) -> dict:
-    from periodfind_bridge import run_from_skyportal_inputs  # shipped per-job
+    try:
+        from .oracle_bridge import run_from_skyportal_inputs
+    except ImportError:
+        from oracle_bridge import run_from_skyportal_inputs  # shipped per-job
 
-    inputs = _materialize_inputs(inputs)
-    resource_id = inputs.get("resource_id", "obj")
-    return run_from_skyportal_inputs(inputs, resource_id=resource_id)
+    resource_id = (
+        inputs.get("resource_id")
+        or (inputs.get("analysis_parameters") or {}).get("obj_id")
+        or "obj"
+    )
+    return run_from_skyportal_inputs(inputs, resource_id=resource_id, work_dir=".")
 
 
 def bundle_for_skyportal(result: dict) -> dict:
@@ -55,26 +47,19 @@ def bundle_for_skyportal(result: dict) -> dict:
     if result.get("status") == "failure":
         return {
             "status": "failure",
-            "message": result.get("message", "periodfind failed"),
+            "message": result.get("message", "ORACLE failed"),
             "analysis": {},
         }
-
     analysis: dict = {}
     if result.get("results") is not None:
-        # "json" format: the object itself, not a base64 string.
         analysis["results"] = {"format": "json", "data": result["results"]}
-    plot_file = result.get("plot_file")
-    if plot_file and Path(plot_file).exists():
-        analysis["plots"] = [
-            {"format": "png", "data": base64.b64encode(Path(plot_file).read_bytes()).decode()}
-        ]
     if result.get("annotations"):
-        # Consumed by the analysis webhook to create/update source annotations
-        # (the `period` key drives phase-folding on the source page).
         analysis["annotations"] = result["annotations"]
+    if result.get("classifications"):
+        analysis["classifications"] = result["classifications"]
     return {
         "status": "success",
-        "message": result.get("message", "period found"),
+        "message": result.get("message", "ORACLE complete"),
         "analysis": analysis,
     }
 
@@ -114,13 +99,11 @@ def main() -> int:
             "analysis": {},
             "_traceback": traceback.format_exc()[-2048:],
         }
-
     print(json.dumps(bundle))
     try:
         upload(bundle)
     except Exception as e:  # noqa: BLE001 — non-fatal; plugin can scrape stdout
         print(f"warning: OSDF upload failed: {e}", file=sys.stderr)
-
     return 0 if bundle["status"] == "success" else 1
 
 

@@ -40,7 +40,7 @@ def parse_args():
     )
     p.add_argument("--token", default=default_token_path())
     p.add_argument("--inputs", default="examples/dry_run_inputs.json")
-    p.add_argument("--wrapper", default="fiesta_wrapper.py")
+    p.add_argument("--wrapper", default="services/lightcurves/fiesta_wrapper.py")
     p.add_argument("--project", default="IGWN", help="HTCondor +ProjectName tag")
     p.add_argument("--poll-seconds", type=int, default=10)
     p.add_argument("--timeout-seconds", type=int, default=300)

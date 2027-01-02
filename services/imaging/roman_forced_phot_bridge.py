@@ -22,7 +22,10 @@ from datetime import date, timedelta
 from itertools import islice, zip_longest
 from pathlib import Path
 
-from roman_slitless_bridge import _list, _number, _vertices, source_position
+try:
+    from .roman_slitless_bridge import _list, _number, _vertices, source_position
+except ImportError:
+    from roman_slitless_bridge import _list, _number, _vertices, source_position  # shipped per-job
 
 SEARCH_URL = "https://mast.stsci.edu/search/roman/api/v0.1/search"
 PAGE = 5000

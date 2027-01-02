@@ -3,7 +3,7 @@ gated behind dry_run, so these run without those heavy deps."""
 
 import pytest
 
-import pygrb_bridge
+from services.gw import pygrb_bridge
 
 # GW170817: the deck's validation trigger.
 _BASE = {

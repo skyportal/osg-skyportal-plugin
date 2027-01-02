@@ -255,8 +255,14 @@ uv run python register_analysis_service.py \
 
 ## How it works
 
-- Submits a wrapper job (e.g. `fiesta_wrapper.py` + `fiesta_bridge.py`) to the OSG AP.
-  Set `batch.enabled` to coalesce many requests into one submit (itemdata).
+- Service bridges, wrappers, and staging helpers live under `services/`, grouped
+  by domain (`lightcurves/`, `classifiers/`, `spectroscopy/`, `gw/`, `imaging/`,
+  `surveys/`); `main.py`, `osdf.py`, and `register_analysis_service.py` stay at
+  the repo root.
+- Submits a wrapper job (e.g. `services/lightcurves/fiesta_wrapper.py` +
+  `fiesta_bridge.py`) to the OSG AP; HTCondor transfers each file flat into the
+  worker's cwd. Set `batch.enabled` to coalesce many requests into one submit
+  (itemdata).
 - An async poller tracks jobs via `condor_q`/`condor_history` and POSTs the
   result (model light curves + posteriors) back to `callback_url`.
 - The schedd **is** the state store: jobs are stamped with `+SkyPortal*`

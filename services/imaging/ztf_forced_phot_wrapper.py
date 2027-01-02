@@ -10,13 +10,19 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from roman_forced_phot_wrapper import main, runtime_env
+try:
+    from .roman_forced_phot_wrapper import main, runtime_env
+except ImportError:
+    from roman_forced_phot_wrapper import main, runtime_env  # shipped per-job
 
 
 def run(inputs: dict) -> dict:
     work = Path.cwd()
     runtime_env(work)
-    from ztf_forced_phot_bridge import run_from_skyportal_inputs  # shipped per-job
+    try:
+        from .ztf_forced_phot_bridge import run_from_skyportal_inputs
+    except ImportError:
+        from ztf_forced_phot_bridge import run_from_skyportal_inputs  # shipped per-job
 
     return run_from_skyportal_inputs(inputs, work_dir=work)
 

@@ -1,12 +1,11 @@
 """
-aframe wrapper — runs inside the ml4gw runtime image on an OSG worker.
+FLARE wrapper — runs inside the FLARE runtime image on an OSG worker.
 
-Contract (same as periodfind_wrapper):
+Contract (same as snid_wrapper / ngsf_wrapper):
 - Reads ``inputs.json`` from cwd (staged by HTCondor file transfer).
-- Runs a targeted GW search via ``aframe_bridge`` (shipped alongside this file).
+- Runs the classification via ``flare_bridge`` (shipped alongside this file).
 - Bundles the result as SkyPortal's analysis-callback JSON
-  ``{status, message, analysis: {results, plots, annotations}}``. The
-  ``annotations`` carry the aframe detection statistic and FAR.
+  ``{status, message, analysis: {results, plots, annotations}}``.
 - Optionally PUTs the bundle to ``$OSDF_OUTPUT_URL``; always writes it to stdout
   so the plugin's poller can scrape it.
 """
@@ -31,10 +30,17 @@ def load_inputs(path: Path = Path("inputs.json")) -> dict:
 
 
 def run(inputs: dict) -> dict:
-    from aframe_bridge import run_from_skyportal_inputs  # shipped per-job
+    try:
+        from .flare_bridge import run_from_skyportal_inputs
+    except ImportError:
+        from flare_bridge import run_from_skyportal_inputs  # shipped per-job
 
-    resource_id = inputs.get("resource_id", "obj")
-    return run_from_skyportal_inputs(inputs, resource_id=resource_id)
+    resource_id = (
+        inputs.get("resource_id")
+        or (inputs.get("analysis_parameters") or {}).get("obj_id")
+        or "obj"
+    )
+    return run_from_skyportal_inputs(inputs, resource_id=resource_id, work_dir=".")
 
 
 def bundle_for_skyportal(result: dict) -> dict:
@@ -42,24 +48,29 @@ def bundle_for_skyportal(result: dict) -> dict:
     if result.get("status") == "failure":
         return {
             "status": "failure",
-            "message": result.get("message", "aframe failed"),
+            "message": result.get("message", "FLARE failed"),
             "analysis": {},
         }
-
     analysis: dict = {}
     if result.get("results") is not None:
-        # "json" format: the object itself, not a base64 string.
         analysis["results"] = {"format": "json", "data": result["results"]}
-    plot_file = result.get("plot_file")
-    if plot_file and Path(plot_file).exists():
-        analysis["plots"] = [
-            {"format": "png", "data": base64.b64encode(Path(plot_file).read_bytes()).decode()}
-        ]
+    plots = []
+    for path in result.get("plot_files") or []:
+        png = Path(path)
+        if png.exists():
+            plots.append({"format": "png", "data": base64.b64encode(png.read_bytes()).decode()})
+    if plots:
+        analysis["plots"] = plots
     if result.get("annotations"):
         analysis["annotations"] = result["annotations"]
+    if result.get("classifications"):
+        analysis["classifications"] = result["classifications"]
+    # FLARE's forecast of the g and r light curve, in fiesta's per-filter overlay form
+    if result.get("model_lightcurve"):
+        analysis["model_lightcurve"] = result["model_lightcurve"]
     return {
         "status": "success",
-        "message": result.get("message", "aframe search complete"),
+        "message": result.get("message", "FLARE complete"),
         "analysis": analysis,
     }
 
@@ -99,13 +110,11 @@ def main() -> int:
             "analysis": {},
             "_traceback": traceback.format_exc()[-2048:],
         }
-
     print(json.dumps(bundle))
     try:
         upload(bundle)
     except Exception as e:  # noqa: BLE001 — non-fatal; plugin can scrape stdout
         print(f"warning: OSDF upload failed: {e}", file=sys.stderr)
-
     return 0 if bundle["status"] == "success" else 1
 
 

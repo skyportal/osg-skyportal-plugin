@@ -835,7 +835,7 @@ def test_submit_jobs_batch_one_cluster_many_procs(plugin_cfg, tmp_path, last_sub
 def test_batch_oracle_ships_all_staged_files(plugin_cfg, tmp_path, last_itemdata, monkeypatch):
     """A batched oracle proc's extra_files carries every staged path (alert metadata
     AND cutout), not just the first -- each as a leading-comma append."""
-    import oracle_staging
+    from services.classifiers import oracle_staging
 
     staged = [tmp_path / "oracle_alert.json", tmp_path / "oracle_cutout.fits.gz"]
     for p in staged:
@@ -1087,7 +1087,7 @@ def test_batch_transfer_ships_extra_files_for_fleet(
 ):
     """fleet (like oracle/flare) stages a per-proc file; the batch transfer list must
     carry $(extra_files) so the staged host reaches the job -- not only for oracle."""
-    import fleet_staging
+    from services.classifiers import fleet_staging
 
     staged = [tmp_path / "fleet_host.json"]
     staged[0].write_text("{}")
@@ -1110,7 +1110,7 @@ def test_batch_transfer_ships_extra_files_for_survey_sim(
     plugin_cfg, last_submit_desc, last_itemdata, tmp_path, monkeypatch
 ):
     """survey_sim stages per-proc skymap and observation files onto batch procs too."""
-    import survey_sim_staging
+    from services.surveys import survey_sim_staging
 
     staged = [tmp_path / "survey_sim_skymap.npz", tmp_path / "survey_sim_observations.json"]
     for p in staged:
@@ -1141,7 +1141,7 @@ class TestRomanSlitlessEndpoint(_AppTestCase):
     def _post(self, covering):
         from unittest import mock
 
-        import roman_slitless_bridge
+        from services.imaging import roman_slitless_bridge
 
         body = {"inputs": _ROMAN_WPY, "callback_url": "http://cb/x", "callback_method": "POST",
                 "resource_id": "2026wpy"}  # fmt: skip
@@ -1156,7 +1156,7 @@ class TestRomanSlitlessEndpoint(_AppTestCase):
             )
 
     def test_service_name_routes_to_the_wrapper_and_refuses_no_coverage(self):
-        import roman_slitless_bridge
+        from services.imaging import roman_slitless_bridge
 
         r = self._post([])
         assert r.code == 422
@@ -1175,7 +1175,7 @@ class TestRomanForcedPhotEndpoint(_AppTestCase):
     def _post(self, images):
         from unittest import mock
 
-        import roman_forced_phot_bridge
+        from services.imaging import roman_forced_phot_bridge
 
         inputs = {**_ROMAN_WPY, "analysis_parameters": {"start_date": "2026-11-01"}}
         body = {"inputs": inputs, "callback_url": "http://cb/x", "callback_method": "POST",
@@ -1189,7 +1189,7 @@ class TestRomanForcedPhotEndpoint(_AppTestCase):
             )
 
     def test_a_position_without_images_is_refused(self):
-        import roman_forced_phot_bridge
+        from services.imaging import roman_forced_phot_bridge
 
         r = self._post([])
         assert r.code == 422
@@ -1351,7 +1351,7 @@ class TestZtfForcedPhotEndpoint(_AppTestCase):
         }
 
     def test_a_position_without_images_is_refused(self):
-        import ztf_forced_phot_bridge
+        from services.imaging import ztf_forced_phot_bridge
 
         r = self._post()
         assert r.code == 422
@@ -1506,3 +1506,15 @@ def test_insufficient_data_reason_checks_mosfit_require_redshift():
         },
     }
     assert main._insufficient_data_reason(with_z) is None
+
+
+@pytest.mark.parametrize("wrapper", ["", *sorted(main.WRAPPER_FILES)])
+def test_wrapper_spec_files_exist_with_bare_entry_and_unique_basenames(wrapper):
+    plugin_dir = Path(main.__file__).parent
+    script, files = main._wrapper_spec(wrapper, plugin_dir)
+    # HTCondor flattens transfer_input_files into the worker cwd.
+    assert Path(script).name == script
+    assert all(f.is_file() for f in files)
+    basenames = [f.name for f in files]
+    assert len(basenames) == len(set(basenames))
+    assert script == basenames[0]

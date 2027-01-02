@@ -7,8 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-import fiesta_bridge
-import fiesta_wrapper
+from services.lightcurves import fiesta_bridge, fiesta_wrapper
 
 
 def test_limit_cpu_affinity_caps_to_request(monkeypatch):
@@ -104,7 +103,7 @@ def test_bundle_for_skyportal_includes_plots(tmp_path):
 def test_upload_uses_bearer_from_env(tmp_path, monkeypatch):
     monkeypatch.setenv("OSDF_OUTPUT_URL", "https://origin/jobs/x.json")
     monkeypatch.setenv("BEARER_TOKEN", "abc.def.ghi")
-    with patch("fiesta_wrapper.requests.put") as mput:
+    with patch("services.lightcurves.fiesta_wrapper.requests.put") as mput:
         mput.return_value = MagicMock(raise_for_status=lambda: None)
         ok = fiesta_wrapper.upload({"status": "success", "message": "", "analysis": {}})
         assert ok is True

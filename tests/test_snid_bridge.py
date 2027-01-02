@@ -10,7 +10,7 @@ import io
 
 import pytest
 
-import snid_bridge
+from services.spectroscopy import snid_bridge
 
 # A real `sage identify` summary line + its .output template table (SN 2024ggi).
 SUMMARY_LINE = (

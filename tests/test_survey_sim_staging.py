@@ -6,7 +6,7 @@ import json
 
 import numpy as np
 
-import survey_sim_staging as ss
+from services.surveys import survey_sim_staging as ss
 
 
 class _FakeResp:

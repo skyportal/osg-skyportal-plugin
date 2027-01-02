@@ -312,7 +312,7 @@ class FakeIrsa:
 @pytest.fixture
 def irsa(monkeypatch) -> Iterator[FakeIrsa]:
     """An archive on this machine in IRSA's place, whose 503s cost no waiting."""
-    import ztf_forced_phot_bridge
+    from services.imaging import ztf_forced_phot_bridge
 
     fake = FakeIrsa()
 

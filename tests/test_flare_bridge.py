@@ -7,7 +7,7 @@ import io
 
 import pytest
 
-import flare_bridge
+from services.classifiers import flare_bridge
 
 PHOT_COLUMNS = ["mjd", "filter", "mag", "magerr", "limiting_mag", "instrument_name"]
 

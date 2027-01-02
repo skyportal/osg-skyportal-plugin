@@ -54,7 +54,10 @@ def _fetch_onsource(t_event, model, ifos, pad, params):
     series, missing = [], []
     for ifo in ifos:
         if source in ("gwdatafind", "osdf", "igwn"):
-            import igwn_strain  # shipped per-job
+            try:
+                from . import igwn_strain
+            except ImportError:
+                import igwn_strain  # shipped per-job
 
             frametype = igwn_strain.per_ifo(params, "frametype", "{ifo}_HOFT_C00", ifo)
             channel = igwn_strain.per_ifo(params, "channel", "{ifo}:GDS-CALIB_STRAIN", ifo)

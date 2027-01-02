@@ -8,7 +8,7 @@ import sys
 
 import pytest
 
-import ztf_forced_phot_bridge as fp
+from services.imaging import ztf_forced_phot_bridge as fp
 
 PLACE = (504, 16, 1)
 
@@ -301,7 +301,7 @@ def forced_phot(monkeypatch, tmp_path):
         "    }), flush=True)\n"
     )
     program.chmod(0o755)
-    monkeypatch.setattr("roman_forced_phot_bridge.PROGRAM", str(program))
+    monkeypatch.setattr("services.imaging.roman_forced_phot_bridge.PROGRAM", str(program))
 
 
 def run(tmp_path, session=None, **params):

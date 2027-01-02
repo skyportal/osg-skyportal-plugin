@@ -3,8 +3,8 @@ OSDF/HTTPS URLs are fetched, background is optional, missing required files warn
 
 from pathlib import Path
 
-import aframe_staging
 import osdf
+from services.gw import aframe_staging
 
 
 def test_local_paths_copied_to_canonical_basenames(tmp_path):
