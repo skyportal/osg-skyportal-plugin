@@ -98,7 +98,13 @@ def run(inputs: dict[str, Any]) -> dict[str, Any]:
             "_stub": True,
         }
 
-    from gw_kn_bridge import run_batch_from_skyportal_inputs, run_from_skyportal_inputs
+    try:
+        from .gw_kn_bridge import run_batch_from_skyportal_inputs, run_from_skyportal_inputs
+    except ImportError:
+        from gw_kn_bridge import (  # shipped per-job
+            run_batch_from_skyportal_inputs,
+            run_from_skyportal_inputs,
+        )
 
     inputs = _materialize_inputs(inputs)
     if isinstance(candidates, list) and candidates:
@@ -174,7 +180,10 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--n-live", type=int, default=1024)
         p.add_argument("--n-delete", type=int, default=512)
         ns = p.parse_args(args)
-        from gw_kn_bridge import prewarm_jax_cache
+        try:
+            from .gw_kn_bridge import prewarm_jax_cache
+        except ImportError:
+            from gw_kn_bridge import prewarm_jax_cache  # shipped per-job
 
         out = prewarm_jax_cache(
             ns.prewarm_cache,

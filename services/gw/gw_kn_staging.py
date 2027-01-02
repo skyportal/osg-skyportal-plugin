@@ -164,16 +164,8 @@ def stage(cfg: dict, inputs: dict, job_dir: Path, log=print) -> list[Path]:
         # Single-candidate sky coords / redshift from /api/sources/<resource_id>.
         rid = inputs.get("resource_id")
         needs_sky = (
-            params.get("ra") is None
-            and inputs.get("ra") is None
-            and gcn.get("ra") is None
-            and params.get("event_name") is None
-        ) or (
-            params.get("dec") is None
-            and inputs.get("dec") is None
-            and gcn.get("dec") is None
-            and params.get("event_name") is None
-        )
+            params.get("ra") is None and inputs.get("ra") is None and gcn.get("ra") is None
+        ) or (params.get("dec") is None and inputs.get("dec") is None and gcn.get("dec") is None)
         needs_z = params.get("redshift") is None and not inputs.get("redshift")
         if rid and (needs_sky or needs_z):
             try:

@@ -8,10 +8,7 @@ from pathlib import Path
 
 import pytest
 
-import gw_kn_bridge
-import gw_kn_physics
-import gw_kn_staging
-import gw_kn_wrapper
+from services.gw import gw_kn_bridge, gw_kn_physics, gw_kn_staging, gw_kn_wrapper
 
 
 def test_params_gcn_event_and_sky_radians():
@@ -30,9 +27,23 @@ def test_params_gcn_event_and_sky_radians():
     assert dec_rad == pytest.approx(math.radians(-23.381495))
 
 
-def test_params_event_name_defaults_to_gwsl_catalogue():
+def test_params_event_name_does_not_switch_data_source():
     p = gw_kn_bridge._params({"analysis_parameters": {"event_name": "GW170817"}})
-    assert p["data_source"] == "gwsl_catalogue"
+    assert p["data_source"] == "gwdatafind"
+
+
+def test_gwsl_catalogue_data_source_is_rejected(tmp_path):
+    pytest.importorskip("gwsl.prior")
+    params = gw_kn_bridge._params(
+        {
+            "analysis_parameters": {
+                "data_source": "gwsl_catalogue",
+                "trigger_time": 1187008882.43,
+            }
+        }
+    )
+    with pytest.raises(ValueError, match="Unsupported data_source"):
+        gw_kn_bridge._load_gw_fd(params, tmp_path)
 
 
 def test_insufficient_data_reason_checks():
@@ -326,7 +337,7 @@ def test_weighted_median_differs_from_mean_on_skewed_samples():
 def test_igwn_strain_fetch_frames_signature_matches_bridge():
     import inspect
 
-    import igwn_strain
+    from services.gw import igwn_strain
 
     sig = inspect.signature(igwn_strain.fetch_frames)
     bound = sig.bind("H", "H1_HOFT_C00", 1187008000.0, 1187009000.0, Path("/tmp"), host="h")
@@ -335,14 +346,12 @@ def test_igwn_strain_fetch_frames_signature_matches_bridge():
     assert not hasattr(igwn_strain, "fetch_osdf")
 
 
-def test_real_gwsl_catalogue_event_and_rounded_dateobs_bounds(tmp_path, monkeypatch):
-    """Exercise real gwsl.data.Event, frequency_domain, Bounds, search, and CompiledLikelihood."""
+def test_real_gwsl_bns_fiducial_search_and_light_travel_delays(tmp_path, monkeypatch):
+    """Exercise BNS-tuned fiducial search + loudest-detector light-travel arrival times."""
     np = pytest.importorskip("numpy")
-    gwsl_data = pytest.importorskip("gwsl.data")
-    gwsl_prior = pytest.importorskip("gwsl.prior")
+    gwsl_det = pytest.importorskip("gwsl.detectors")
     gwsl_inj = pytest.importorskip("gwsl.injections")
     gwsl_wf = pytest.importorskip("gwsl.waveforms")
-    gwsl_det = pytest.importorskip("gwsl.detectors")
     jnp = pytest.importorskip("jax.numpy")
 
     rate = 2048.0
@@ -352,56 +361,14 @@ def test_real_gwsl_catalogue_event_and_rounded_dateobs_bounds(tmp_path, monkeypa
     t_start_arr = true_gps - 48.0
     rng = np.random.default_rng(17)
 
-    # Construct a real gwsl.data.Event (no HF download) and run the gwsl_catalogue path.
-    f_psd, s_h1 = gwsl_inj.design_psd("H1")
-    _, s_l1 = gwsl_inj.design_psd("L1")
-    strain = {
-        "H1": (rng.normal(0.0, 1e-21, size=n_tot), t_start_arr, rate),
-        "L1": (rng.normal(0.0, 1e-21, size=n_tot), t_start_arr, rate),
-    }
-    psd = {"H1": (f_psd, s_h1), "L1": (f_psd, s_l1)}
-    settings = {
-        "detectors": ["H1", "L1"],
-        "trigger_time": true_gps,
-        "duration": duration,
-        "post_trigger_duration": 2.0,
-        "tukey_roll_off": 0.4,
-        "f_min": {"H1": 30.0, "L1": 30.0},
-        "f_max": {"H1": 512.0, "L1": 512.0},
-        "f_ref": 20.0,
-    }
-    real_event = gwsl_data.Event(
-        name="GW170817",
-        detectors=["H1", "L1"],
-        strain=strain,
-        psd=psd,
-        settings=settings,
-        priors={},
-        info={"simulated": True},
-        calibration={},
-    )
-    monkeypatch.setattr(gwsl_data, "load_event", lambda name: real_event)
-
-    cat_params = gw_kn_bridge._params({"analysis_parameters": {"event_name": "GW170817"}})
-    gw_data_cat = gw_kn_bridge._load_gw_fd(cat_params, tmp_path)
-    assert isinstance(gw_data_cat["fd"], gwsl_data.FrequencyData)
-    assert isinstance(gw_data_cat["bounds"], gwsl_prior.Bounds)
-    gw_like, coords, ra_rad, dec_rad, _meta = gw_kn_bridge._build_gw_for_sky(
-        gw_data_cat, cat_params, None, None
-    )
-    assert math.isfinite(ra_rad) and math.isfinite(dec_rad)
-    assert hasattr(gw_like, "with_shift")
-    assert coords is not None
-
-    # Exercise the non-catalogue Bounds + search path with a whole-second SkyPortal dateobs
-    # ("2017-08-17T12:41:04" -> 1187008882.0 vs true signal at 1187008882.43, +0.43 s offset).
+    # Whole-second SkyPortal dateobs ("2017-08-17T12:41:04" -> 1187008882.0 vs true +0.43 s).
     rounded_params = gw_kn_bridge._params(
         {
             "ra": 197.450374,
             "dec": -23.381495,
             "analysis_parameters": {
                 "data_source": "gwosc",
-                "detectors": ["H1", "L1"],
+                "detectors": ["H1", "L1", "V1"],
                 "gcn_dateobs": "2017-08-17T12:41:04",
                 "duration": duration,
                 "psd_seconds": 32.0,
@@ -413,11 +380,15 @@ def test_real_gwsl_catalogue_event_and_rounded_dateobs_bounds(tmp_path, monkeypa
     )
     assert rounded_params["trigger_time"] == pytest.approx(1187008882.0, abs=1e-3)
 
-    # Inject a loud BNS signal at true_gps (+0.43 s after the rounded trigger) into time domain.
+    # Inject a realistic GW170817-like BNS signal (d_L=40 Mpc, colored design PSD noise) at
+    # true_gps, with Virgo quieter than H1/L1 plus a false peak 0.9 s earlier in Virgo so
+    # per-detector arrival times would mis-locate V1 while loudest-detector + light-travel
+    # delays keeps V1 exact.
     freqs = np.fft.rfftfreq(n_tot, d=1.0 / rate)
+    df_tot = rate / n_tot
     band = (freqs >= 30.0) & (freqs <= 512.0)
     hp, hc = gwsl_wf.phenomd_nrtidalv2(
-        jnp.asarray(freqs[band]), 1.1975, 0.9, 0.0, 0.0, 300.0, 400.0, 20.0, 0.4, 20.0
+        jnp.asarray(freqs[band]), 1.1975, 0.9, 0.0, 0.0, 300.0, 400.0, 40.0, 0.4, 20.0
     )
     gmst = gwsl_det.sidereal_time(true_gps)
     ra_r, dec_r = math.radians(197.450374), math.radians(-23.381495)
@@ -438,7 +409,7 @@ def test_real_gwsl_catalogue_event_and_rounded_dateobs_bounds(tmp_path, monkeypa
             return _FakeTS(self.value[i0:i1], start, self.sample_rate.value)
 
     ts_map = {}
-    for det in ("H1", "L1"):
+    for det in ("H1", "L1", "V1"):
         fp, fc, delay = gwsl_det.response(gwsl_det.detector(det), ra_r, dec_r, 0.5, gmst)
         h_band = np.array(
             gwsl_det.project(
@@ -451,10 +422,19 @@ def test_real_gwsl_catalogue_event_and_rounded_dateobs_bounds(tmp_path, monkeypa
             ),
             dtype=complex,
         )
-        spec = np.zeros(freqs.size, dtype=complex)
-        spec[band] = h_band
-        sig_td = np.fft.irfft(spec, n=n_tot) * rate
-        ts_map[det] = _FakeTS(sig_td + rng.normal(0.0, 1e-22, size=n_tot), t_start_arr, rate)
+        f_psd, s_psd = gwsl_inj.design_psd(det)
+        # Scale PSD to ~O2 sensitivity so network SNR is ~25-35 (GW170817-like).
+        psd_full = 10.0 * np.interp(freqs, f_psd, s_psd)
+        sigma = np.sqrt(psd_full / (4.0 * df_tot))
+        noise_f = (rng.normal(size=freqs.size) + 1j * rng.normal(size=freqs.size)) * sigma
+        noise_f[0] = noise_f[-1] = 0.0
+        spec = noise_f
+        spec[band] += h_band
+        if det == "V1":
+            # Add a false template-like spike 0.9 s earlier in Virgo to bait per-det search.
+            spec[band] += 1.5 * h_band * np.exp(2j * np.pi * freqs[band] * 0.9)
+        data_td = np.fft.irfft(spec, n=n_tot) * rate
+        ts_map[det] = _FakeTS(data_td, t_start_arr, rate)
 
     import sys
     import types
@@ -471,32 +451,47 @@ def test_real_gwsl_catalogue_event_and_rounded_dateobs_bounds(tmp_path, monkeypa
 
     gw_data_r = gw_kn_bridge._load_gw_fd(rounded_params, tmp_path)
     assert gw_data_r["bounds"].t_c[0] < 0.43 < gw_data_r["bounds"].t_c[1]
-    t_expected_h1 = (
-        true_gps
-        - gw_data_r["fd"].t_start
-        + float(gwsl_det.response(gwsl_det.detector("H1"), ra_r, dec_r, 0.5, gmst)[2])
-    )
-    # Coarse template bank (~1% M_c spacing) lands well within gwsl's SHIFT_MAX = 0.05 s.
-    assert abs(gw_data_r["t_detectors_default"]["H1"] - t_expected_h1) < 0.05
-    gw_like_r, _coords_r, _, _, _ = gw_kn_bridge._build_gw_for_sky(
+    assert gw_data_r["fiducial"]["M_c"] == pytest.approx(1.1975, abs=5e-4)
+    assert gw_data_r["fiducial"]["q"] == pytest.approx(0.9)
+    assert gw_data_r["fiducial"]["chi_1"] == pytest.approx(0.0)
+    loudest_det, _loudest_t = gw_data_r["loudest_arrival"]
+    assert loudest_det in ("H1", "L1")
+
+    gw_like_search, _coords, _, _, _ = gw_kn_bridge._build_gw_for_sky(
         gw_data_r, rounded_params, ra_r, dec_r
     )
-    ll_val = float(
-        gw_like_r(
-            {
-                "M_c": 1.1975,
-                "q": 0.9,
-                "chi_1": 0.0,
-                "chi_2": 0.0,
-                "lambda_1": 300.0,
-                "lambda_2": 400.0,
-                "d_L": 20.0,
-                "iota": 0.4,
-                "ra": ra_r,
-                "dec": dec_r,
-                "psi": 0.5,
-                "t_c": 0.43,
-            }
-        )
+
+    # Compare against exact-fiducial, exact-arrival-time likelihood at the true parameters.
+    exact_data = {
+        **gw_data_r,
+        "trigger_gps": true_gps,
+        "fiducial": {
+            "M_c": 1.1975,
+            "q": 0.9,
+            "chi_1": 0.0,
+            "chi_2": 0.0,
+            "lambda_1": 0.0,
+            "lambda_2": 0.0,
+        },
+        "loudest_arrival": None,
+    }
+    gw_like_exact, _, _, _, _ = gw_kn_bridge._build_gw_for_sky(
+        exact_data, rounded_params, ra_r, dec_r
     )
-    assert math.isfinite(ll_val) and ll_val > 10.0
+    pt_base = {
+        "M_c": 1.1975,
+        "q": 0.9,
+        "chi_1": 0.0,
+        "chi_2": 0.0,
+        "lambda_1": 300.0,
+        "lambda_2": 400.0,
+        "d_L": 40.0,
+        "iota": 0.4,
+        "ra": ra_r,
+        "dec": dec_r,
+        "psi": 0.5,
+    }
+    ll_search = float(gw_like_search({**pt_base, "t_c": 0.43}))
+    ll_exact = float(gw_like_exact({**pt_base, "t_c": 0.0}))
+    assert math.isfinite(ll_search) and ll_search > 100.0
+    assert abs(ll_search - ll_exact) < 0.2

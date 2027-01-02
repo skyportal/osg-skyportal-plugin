@@ -507,8 +507,13 @@ WRAPPER_FILES = {
         ],
     ),
     "gw_kn": (
-        "gw_kn_wrapper.py",
-        ["gw_kn_bridge.py", "gw_kn_physics.py", "fiesta_bridge.py", "igwn_strain.py"],
+        "services/gw/gw_kn_wrapper.py",
+        [
+            "services/gw/gw_kn_bridge.py",
+            "services/gw/gw_kn_physics.py",
+            "services/lightcurves/fiesta_bridge.py",
+            "services/gw/igwn_strain.py",
+        ],
     ),
 }
 _FIESTA_FILES = (
@@ -752,7 +757,7 @@ def _stage_wrapper_job(
 
         transfer += [str(p) for p in survey_sim_staging.stage(cfg, inputs, job_dir, log=log)]
     if wrapper == "gw_kn":
-        import gw_kn_staging
+        from services.gw import gw_kn_staging
 
         transfer += [str(p) for p in gw_kn_staging.stage(cfg, inputs, job_dir, log=log)]
 
@@ -1181,7 +1186,7 @@ def submit_jobs_batch(cfg: dict, items: list[dict]) -> list[tuple[int, int]]:
             if staged:
                 extra_files = "".join("," + str(p) for p in staged)
         elif wrapper == "gw_kn":
-            import gw_kn_staging
+            from services.gw import gw_kn_staging
 
             staged = gw_kn_staging.stage(cfg, it.get("inputs") or {}, job_dir, log=log)
             if staged:
@@ -1322,7 +1327,7 @@ def _insufficient_data_reason(item: dict) -> str | None:
 
             return survey_sim_bridge.insufficient_data_reason(inputs)
         if wrapper == "gw_kn":
-            import gw_kn_bridge
+            from services.gw import gw_kn_bridge
 
             return gw_kn_bridge.insufficient_data_reason(inputs)
         if wrapper == "roman_slitless":

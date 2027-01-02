@@ -26,10 +26,8 @@ DEFAULTS: dict[str, Any] = {
     "surrogate_dir": None,
     "detectors": ["H1", "L1", "V1"],
     # "gwdatafind" fetches IGWN frames over OSDF (needs IGWN AP + scitoken);
-    # "gwsl_catalogue" loads a named catalogue event via gwsl.data.load_event;
     # "gwosc" fetches public open data via gwpy.
     "data_source": "gwdatafind",
-    "event_name": None,
     "gwdatafind_host": "datafind.igwn.org",
     "frametype": None,
     "channel": None,
@@ -115,8 +113,6 @@ def _params(payload: dict[str, Any]) -> dict[str, Any]:
     for key in ("ra", "dec"):
         if params.get(key) is None and payload.get(key) is not None:
             params[key] = payload[key]
-    if "data_source" not in req and params.get("event_name") and gcn.get("gps") is None:
-        params["data_source"] = "gwsl_catalogue"
     return params
 
 
@@ -148,16 +144,12 @@ def insufficient_data_reason(inputs: dict[str, Any]) -> str | None:
         return None
     gcn = inputs.get("gcn_event") or {}
     has_trigger = (
-        params.get("event_name") is not None
-        or params.get("trigger_time") is not None
+        params.get("trigger_time") is not None
         or params.get("gcn_dateobs") is not None
         or gcn.get("dateobs") is not None
     )
     if not has_trigger:
-        return (
-            "gw_kn requires analysis_parameters.event_name, trigger_time, "
-            "gcn_dateobs, or gcn_event.gps."
-        )
+        return "gw_kn requires analysis_parameters.trigger_time, gcn_dateobs, or gcn_event.gps."
     # Multi-candidate batch mode validates candidates list instead of top-level photometry.
     candidates = inputs.get("candidates")
     if isinstance(candidates, list):
@@ -165,12 +157,9 @@ def insufficient_data_reason(inputs: dict[str, Any]) -> str | None:
             return "gw_kn batch mode requires a non-empty candidates list."
         return None
     stage_from_sp = _truthy(params.get("stage_from_skyportal", True))
-    if params.get("event_name") is None:
-        ra_rad, dec_rad = _sky_radians(params)
-        if (ra_rad is None or dec_rad is None) and not (
-            stage_from_sp and inputs.get("resource_id")
-        ):
-            return "gw_kn requires candidate sky coordinates (ra, dec)."
+    ra_rad, dec_rad = _sky_radians(params)
+    if (ra_rad is None or dec_rad is None) and not (stage_from_sp and inputs.get("resource_id")):
+        return "gw_kn requires candidate sky coordinates (ra, dec)."
     phot = inputs.get("photometry")
     if not phot:
         return "gw_kn requires candidate photometry."
@@ -417,138 +406,113 @@ def _weighted_median(values: Any, weights: Any) -> float:
 
 def _load_gw_fd(params: dict[str, Any], outdir: Path) -> dict[str, Any]:
     """Fetch GW strain once for a trigger and return FrequencyData + trigger metadata."""
-    from gwsl.prior import PUBLISHED, Bounds, lvk_bounds
-    from gwsl.search import search as gwsl_search
+    from gwsl.prior import Bounds
 
     data_source = str(params["data_source"]).strip().lower()
     f_ref = float(params["f_ref"])
-    calibration_splines = None
-    default_ra = default_dec = None
+    detectors = list(params["detectors"])
+    trigger_gps = _to_gps(float(params["trigger_time"]), str(params["time_format"]))
+    duration = float(params["duration"])
+    psd_seconds = float(params["psd_seconds"])
+    sample_rate = int(params["sample_rate"])
+    t_c_window = float(params["t_c_window"])
+    post_trigger = max(2.0, t_c_window + 1.0)
+    fetch_start = trigger_gps + post_trigger - max(duration, psd_seconds)
+    fetch_end = trigger_gps + max(16.0, post_trigger + 4.0)
+    strain_by_det: dict[str, Any] = {}
 
-    if data_source == "gwsl_catalogue":
-        from gwsl.calibration import event_calibration
-        from gwsl.data import frequency_domain, load_event
+    if data_source == "gwdatafind":
+        from gwpy.timeseries import TimeSeries
 
-        event_name = str(params["event_name"])
-        event = load_event(event_name)
-        fd = frequency_domain(event)
-        detectors = list(event.detectors)
-        trigger_gps = float(event.settings["trigger_time"])
-        f_ref = float(event.settings.get("f_ref", f_ref))
-        pub = PUBLISHED.get(event_name, {})
-        default_ra = float(pub["ra"]) if "ra" in pub else None
-        default_dec = float(pub["dec"]) if "dec" in pub else None
-        bounds = pub["bounds"] if "bounds" in pub else lvk_bounds(event.priors, trigger_gps)
-        lambda_max = float(pub.get("lambda_max", params["lambda_max"]))
-        t_window = max(abs(float(bounds.t_c[0])), abs(float(bounds.t_c[1]))) + 0.05
-        trig = gwsl_search(fd, detectors, trigger_gps - fd.t_start, f_ref, bounds, window=t_window)
+        try:
+            from . import igwn_strain
+        except ImportError:
+            import igwn_strain  # shipped per-job
+
+        frame_dir = outdir / "frames"
+        frame_dir.mkdir(parents=True, exist_ok=True)
+        for det in detectors:
+            ft = igwn_strain.per_ifo(params, "frametype", "{ifo}_HOFT_C00", det)
+            ch = igwn_strain.per_ifo(params, "channel", "{ifo}:GDS-CALIB_STRAIN", det)
+            local_files = igwn_strain.fetch_frames(
+                det[0],
+                ft,
+                fetch_start,
+                fetch_end,
+                frame_dir,
+                host=str(params["gwdatafind_host"]),
+            )
+            if not local_files:
+                continue
+            strain_by_det[det] = TimeSeries.read(local_files, ch, start=fetch_start, end=fetch_end)
+    elif data_source == "gwosc":
+        from gwpy.timeseries import TimeSeries
+
+        for det in detectors:
+            strain_by_det[det] = TimeSeries.fetch_open_data(det, fetch_start, fetch_end, cache=True)
+    else:
+        raise ValueError(f"Unsupported data_source: {data_source!r}")
+
+    if not strain_by_det:
+        raise RuntimeError(f"No GW strain available for {detectors} around GPS {trigger_gps:.2f}")
+    detectors = list(strain_by_det.keys())
+    fd = _strain_to_frequency_data(
+        strain_by_det,
+        trigger_gps=trigger_gps,
+        duration=duration,
+        f_min=float(params["f_min"]),
+        f_max=float(params["f_max"]),
+        sample_rate=sample_rate,
+        post_trigger=post_trigger,
+    )
+    bounds = Bounds(
+        M_c=(float(params["m_c_min"]), float(params["m_c_max"])),
+        q_min=float(params["q_min"]),
+        a_max=float(params["chi_max"]),
+        d_L=(float(params["d_l_min"]), float(params["d_l_max"])),
+        t_c=(-t_c_window, t_c_window),
+    )
+    lambda_max = float(params["lambda_max"])
+    if _truthy(params.get("search_fiducial", True)):
+        import numpy as np
+        from gwsl.search import matched_filter, template_bank
+
+        # BNS-tuned bank (fine M_c grid, non-spinning); keep only the loudest detector's
+        # arrival time so weak detectors cannot lock onto noise peaks.
+        q_grid = (0.9,) if bounds.q_min <= 0.9 else (float(bounds.q_min),)
+        bank = template_bank(bounds.M_c, bounds.q_min, step=1e-4, q=q_grid, chi=(0.0,))
+        mf = matched_filter(
+            fd,
+            detectors,
+            trigger_gps - fd.t_start,
+            f_ref,
+            window=t_c_window + 0.05,
+            f_max=1024.0,
+            batch=32,
+        )
+        rho2, arrival = (np.asarray(x) for x in mf(*bank))
+        j = int(np.argmax(rho2.sum(axis=1)))
+        loudest_idx = int(np.argmax(rho2[j]))
         fiducial = {
-            "M_c": float(params.get("fiducial_m_c", trig.M_c)),
-            "q": float(params.get("fiducial_q", trig.q)),
-            "chi_1": float(trig.chi),
-            "chi_2": float(trig.chi),
+            "M_c": float(params.get("fiducial_m_c", bank[0][j])),
+            "q": float(params.get("fiducial_q", bank[1][j])),
+            "chi_1": float(bank[2][j]),
+            "chi_2": float(bank[2][j]),
             "lambda_1": 0.0,
             "lambda_2": 0.0,
         }
-        t_detectors_default = dict(trig.t_detectors)
-        if _truthy(params.get("calibration", False)):
-            calibration_splines = event_calibration(event)
+        loudest_arrival = (detectors[loudest_idx], float(arrival[j, loudest_idx]))
     else:
-        detectors = list(params["detectors"])
-        trigger_gps = _to_gps(float(params["trigger_time"]), str(params["time_format"]))
-        duration = float(params["duration"])
-        psd_seconds = float(params["psd_seconds"])
-        sample_rate = int(params["sample_rate"])
-        t_c_window = float(params["t_c_window"])
-        post_trigger = max(2.0, t_c_window + 1.0)
-        fetch_start = trigger_gps + post_trigger - max(duration, psd_seconds)
-        fetch_end = trigger_gps + max(16.0, post_trigger + 4.0)
-        strain_by_det: dict[str, Any] = {}
-
-        if data_source == "gwdatafind":
-            from gwpy.timeseries import TimeSeries
-
-            import igwn_strain
-
-            frame_dir = outdir / "frames"
-            frame_dir.mkdir(parents=True, exist_ok=True)
-            for det in detectors:
-                ft = igwn_strain.per_ifo(params, "frametype", "{ifo}_HOFT_C00", det)
-                ch = igwn_strain.per_ifo(params, "channel", "{ifo}:GDS-CALIB_STRAIN", det)
-                local_files = igwn_strain.fetch_frames(
-                    det[0],
-                    ft,
-                    fetch_start,
-                    fetch_end,
-                    frame_dir,
-                    host=str(params["gwdatafind_host"]),
-                )
-                if not local_files:
-                    continue
-                strain_by_det[det] = TimeSeries.read(
-                    local_files, ch, start=fetch_start, end=fetch_end
-                )
-        elif data_source == "gwosc":
-            from gwpy.timeseries import TimeSeries
-
-            for det in detectors:
-                strain_by_det[det] = TimeSeries.fetch_open_data(
-                    det, fetch_start, fetch_end, cache=True
-                )
-        else:
-            raise ValueError(f"Unsupported data_source: {data_source!r}")
-
-        if not strain_by_det:
-            raise RuntimeError(
-                f"No GW strain available for {detectors} around GPS {trigger_gps:.2f}"
-            )
-        detectors = list(strain_by_det.keys())
-        fd = _strain_to_frequency_data(
-            strain_by_det,
-            trigger_gps=trigger_gps,
-            duration=duration,
-            f_min=float(params["f_min"]),
-            f_max=float(params["f_max"]),
-            sample_rate=sample_rate,
-            post_trigger=post_trigger,
-        )
-        bounds = Bounds(
-            M_c=(float(params["m_c_min"]), float(params["m_c_max"])),
-            q_min=float(params["q_min"]),
-            a_max=float(params["chi_max"]),
-            d_L=(float(params["d_l_min"]), float(params["d_l_max"])),
-            t_c=(-t_c_window, t_c_window),
-        )
-        lambda_max = float(params["lambda_max"])
-        if _truthy(params.get("search_fiducial", True)):
-            trig = gwsl_search(
-                fd,
-                detectors,
-                trigger_gps - fd.t_start,
-                f_ref,
-                bounds,
-                window=t_c_window + 0.05,
-            )
-            fiducial = {
-                "M_c": float(params.get("fiducial_m_c", trig.M_c)),
-                "q": float(params.get("fiducial_q", trig.q)),
-                "chi_1": float(trig.chi),
-                "chi_2": float(trig.chi),
-                "lambda_1": 0.0,
-                "lambda_2": 0.0,
-            }
-            t_detectors_default = dict(trig.t_detectors)
-        else:
-            mc_mid = 0.5 * (float(params["m_c_min"]) + float(params["m_c_max"]))
-            fiducial = {
-                "M_c": float(params.get("fiducial_m_c", mc_mid)),
-                "q": float(params.get("fiducial_q", 0.9)),
-                "chi_1": 0.0,
-                "chi_2": 0.0,
-                "lambda_1": 0.0,
-                "lambda_2": 0.0,
-            }
-            t_detectors_default = None
+        mc_mid = 0.5 * (float(params["m_c_min"]) + float(params["m_c_max"]))
+        fiducial = {
+            "M_c": float(params.get("fiducial_m_c", mc_mid)),
+            "q": float(params.get("fiducial_q", 0.9)),
+            "chi_1": 0.0,
+            "chi_2": 0.0,
+            "lambda_1": 0.0,
+            "lambda_2": 0.0,
+        }
+        loudest_arrival = None
 
     return {
         "fd": fd,
@@ -558,11 +522,9 @@ def _load_gw_fd(params: dict[str, Any], outdir: Path) -> dict[str, Any]:
         "fiducial": fiducial,
         "bounds": bounds,
         "lambda_max": lambda_max,
-        "calibration": calibration_splines,
+        "calibration": None,
         "data_source": data_source,
-        "default_ra": default_ra,
-        "default_dec": default_dec,
-        "t_detectors_default": t_detectors_default,
+        "loudest_arrival": loudest_arrival,
     }
 
 
@@ -581,7 +543,10 @@ def _build_gw_for_sky(
     from gwsl.prior import TidalPrior
     from gwsl.waveforms import AMPLITUDE_PHASE
 
-    from gw_kn_physics import make_gwsl_irls_fd
+    try:
+        from .gw_kn_physics import make_gwsl_irls_fd
+    except ImportError:
+        from gw_kn_physics import make_gwsl_irls_fd  # shipped per-job
 
     fd = gw_data["fd"]
     detectors = gw_data["detectors"]
@@ -590,24 +555,19 @@ def _build_gw_for_sky(
     fiducial = gw_data["fiducial"]
     waveform = str(params["waveform"])
 
-    if ra_rad is None:
-        ra_rad = gw_data["default_ra"]
-    if dec_rad is None:
-        dec_rad = gw_data["default_dec"]
     if ra_rad is None or dec_rad is None:
         raise ValueError("ra and dec are required to build GW likelihood")
 
     gmst = sidereal_time(trigger_gps)
-    t_trigger = trigger_gps - fd.t_start
-    if gw_data["t_detectors_default"] is not None:
-        # Arrival times from gwsl's matched-filter search stay valid for every candidate sky
-        # position because each detector's peak is already measured in the data.
-        t_detectors = dict(gw_data["t_detectors_default"])
+    delays = {
+        det: float(response(detector(det), ra_rad, dec_rad, 0.0, gmst)[2]) for det in detectors
+    }
+    if gw_data.get("loudest_arrival") is not None:
+        loudest_det, loudest_t = gw_data["loudest_arrival"]
+        t_geo = loudest_t - delays[loudest_det]
     else:
-        t_detectors = {}
-        for det in detectors:
-            _, _, delay = response(detector(det), ra_rad, dec_rad, 0.0, gmst)
-            t_detectors[det] = float(t_trigger + float(delay))
+        t_geo = trigger_gps - fd.t_start
+    t_detectors = {det: float(t_geo + delays[det]) for det in detectors}
 
     meta: dict[str, Any] = {"detectors": detectors, "data_source": gw_data["data_source"]}
     fd_active = fd
@@ -676,7 +636,10 @@ def run_joint_pe(
     """Run joint GW+KN nested sampling and optional GW-only/KN-only evidence runs."""
     import jax.numpy as jnp
 
-    from gw_kn_physics import couple_bns_ejecta, couple_extrinsic
+    try:
+        from .gw_kn_physics import couple_bns_ejecta, couple_extrinsic
+    except ImportError:
+        from gw_kn_physics import couple_bns_ejecta, couple_extrinsic  # shipped per-job
 
     if coupling == "extrinsic":
         couple_fn = lambda p: couple_extrinsic(p, fixed_redshift=fixed_redshift)  # noqa: E731
@@ -765,8 +728,14 @@ def run_from_skyportal_inputs(
     from fiesta.models import FluxSurrogate
     from fiesta.utils import load_event_data
 
-    import fiesta_bridge
-    from gw_kn_physics import gps_to_mjd
+    try:
+        from services.lightcurves import fiesta_bridge
+    except ImportError:
+        import fiesta_bridge  # shipped per-job
+    try:
+        from .gw_kn_physics import gps_to_mjd
+    except ImportError:
+        from gw_kn_physics import gps_to_mjd  # shipped per-job
 
     try:
         backend = jax.default_backend()
@@ -948,7 +917,7 @@ def run_batch_from_skyportal_inputs(
 ) -> dict[str, Any]:
     """Score multiple optical candidates against one GW trigger in a single GPU job.
 
-    Fetches the IGWN/GWOSC/catalogue strain once and reuses JAX's compilation cache
+    Fetches the IGWN/GWOSC strain once and reuses JAX's compilation cache
     across every candidate in ``payload['candidates']``, returning a summary ranked
     descending by ``log_bayes_factor_assoc``.
     """
@@ -1076,7 +1045,10 @@ def prewarm_jax_cache(
     from gwsl.latent import latent_nested_sampling
     from gwsl.prior import PUBLISHED, TidalPrior
 
-    from gw_kn_physics import couple_bns_ejecta, couple_extrinsic, gps_to_mjd
+    try:
+        from .gw_kn_physics import couple_bns_ejecta, couple_extrinsic, gps_to_mjd
+    except ImportError:
+        from gw_kn_physics import couple_bns_ejecta, couple_extrinsic, gps_to_mjd  # shipped per-job
 
     jax.config.update("jax_compilation_cache_dir", str(cache_path))
 
