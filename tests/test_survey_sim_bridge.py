@@ -11,9 +11,9 @@ from dataclasses import dataclass
 import numpy as np
 
 import main
-import survey_sim_bridge as sb
-import survey_sim_staging as ss
-import survey_sim_wrapper as sw
+from services.surveys import survey_sim_bridge as sb
+from services.surveys import survey_sim_staging as ss
+from services.surveys import survey_sim_wrapper as sw
 
 
 @dataclass

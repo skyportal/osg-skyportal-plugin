@@ -5,7 +5,7 @@ leaf->Sitewide taxonomy map (the science runs in the ORACLE image)."""
 import csv
 import io
 
-import oracle_bridge
+from services.classifiers import oracle_bridge
 
 PHOT_COLUMNS = ["mjd", "filter", "mag", "magerr", "limiting_mag"]
 

@@ -2,7 +2,7 @@
 the fetch. The in-process BOOM query needs a live SkyPortal and is exercised
 there, not here."""
 
-import fleet_staging
+from services.classifiers import fleet_staging
 
 
 def test_stage_host_skips_without_obj_id(tmp_path):
@@ -17,7 +17,7 @@ def test_stage_host_non_fatal_without_skyportal(tmp_path):
 
 
 def test_host_file_matches_bridge():
-    import fleet_bridge
+    from services.classifiers import fleet_bridge
 
     assert fleet_staging.HOST_FILE == fleet_bridge.HOST_FILE
 
@@ -37,7 +37,7 @@ def _inject_fake_boom(monkeypatch, fake_request):
 def test_boom_find_retries_transient_then_succeeds(monkeypatch):
     import requests
 
-    import fleet_staging
+    from services.classifiers import fleet_staging
 
     calls = []
 
@@ -59,7 +59,7 @@ def test_boom_find_does_not_retry_4xx(monkeypatch):
     import pytest
     import requests
 
-    import fleet_staging
+    from services.classifiers import fleet_staging
 
     calls = []
 

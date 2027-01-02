@@ -10,8 +10,8 @@ import urllib.error
 import pytest
 import requests
 
-import roman_forced_phot_bridge as fp
-from roman_slitless_bridge import ra_ranges
+from services.imaging import roman_forced_phot_bridge as fp
+from services.imaging.roman_slitless_bridge import ra_ranges
 
 SQUARE = [(9.9, 19.9), (10.1, 19.9), (10.1, 20.1), (9.9, 20.1)]
 

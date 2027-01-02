@@ -1,15 +1,14 @@
-"""pygrb wrapper — runs inside the pycbc runtime image on an OSG worker.
+"""
+periodfind wrapper — runs inside the periodfind runtime image on an OSG worker.
 
-Contract (same as fiesta_wrapper/mosfit_wrapper):
+Contract (same as fiesta_wrapper):
 - Reads ``inputs.json`` from cwd (staged by HTCondor file transfer).
-- Runs a coherent GW targeted search via ``pygrb_bridge`` (shipped alongside).
+- Runs a period search via ``periodfind_bridge`` (shipped alongside this file).
 - Bundles the result as SkyPortal's analysis-callback JSON
-  ``{status, message, analysis: {model_name, results, plots}}``.
+  ``{status, message, analysis: {results, plots, annotations}}``. The
+  ``annotations`` carry the ``period`` (in days) so the source page can fold.
 - Optionally PUTs the bundle to ``$OSDF_OUTPUT_URL``; always writes it to stdout
   so the plugin's poller can scrape it.
-
-Unlike the light-curve wrappers there is no photometry to materialize: the inputs
-are a trigger time, sky position, and detector list.
 """
 
 from __future__ import annotations
@@ -31,36 +30,54 @@ def load_inputs(path: Path = Path("inputs.json")) -> dict:
     return json.loads(path.read_text())
 
 
-def run(inputs: dict) -> dict:
-    from pygrb_bridge import run_from_skyportal_inputs  # shipped per-job
+def _materialize_inputs(inputs: dict) -> dict:
+    """SkyPortal sends photometry as CSV content; the bridge reads it via
+    astropy either as a path or inline. Write inline CSV to a file so a large
+    payload isn't re-parsed from memory each call."""
+    val = inputs.get("photometry")
+    if isinstance(val, str) and "\n" in val:
+        path = Path("photometry.csv")
+        path.write_text(val)
+        inputs["photometry"] = str(path)
+    return inputs
 
+
+def run(inputs: dict) -> dict:
+    try:
+        from .periodfind_bridge import run_from_skyportal_inputs
+    except ImportError:
+        from periodfind_bridge import run_from_skyportal_inputs  # shipped per-job
+
+    inputs = _materialize_inputs(inputs)
     resource_id = inputs.get("resource_id", "obj")
     return run_from_skyportal_inputs(inputs, resource_id=resource_id)
 
 
 def bundle_for_skyportal(result: dict) -> dict:
-    """Pack the bridge output into SkyPortal's analysis-callback schema: the JSON
-    result blob (coherent SNR, best GPS, per-detector peaks) plus the trigger-
-    distribution plot."""
+    """Pack the bridge output into SkyPortal's analysis-callback schema."""
     if result.get("status") == "failure":
         return {
             "status": "failure",
-            "message": result.get("message", "pygrb failed"),
+            "message": result.get("message", "periodfind failed"),
             "analysis": {},
         }
 
-    analysis: dict = {"model_name": result.get("source", "pygrb")}
-    result_file = result.get("json_result_file")
-    if result_file and Path(result_file).exists():
-        analysis["results"] = {"format": "json", "data": json.loads(Path(result_file).read_text())}
+    analysis: dict = {}
+    if result.get("results") is not None:
+        # "json" format: the object itself, not a base64 string.
+        analysis["results"] = {"format": "json", "data": result["results"]}
     plot_file = result.get("plot_file")
     if plot_file and Path(plot_file).exists():
         analysis["plots"] = [
             {"format": "png", "data": base64.b64encode(Path(plot_file).read_bytes()).decode()}
         ]
+    if result.get("annotations"):
+        # Consumed by the analysis webhook to create/update source annotations
+        # (the `period` key drives phase-folding on the source page).
+        analysis["annotations"] = result["annotations"]
     return {
         "status": "success",
-        "message": result.get("message", "pygrb search complete"),
+        "message": result.get("message", "period found"),
         "analysis": analysis,
     }
 

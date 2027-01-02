@@ -14,8 +14,8 @@ from astropy.io.votable import from_table, writeto
 from astropy.table import Table
 
 import main
-import roman_slitless_bridge as rb
-import roman_slitless_wrapper as rw
+from services.imaging import roman_slitless_bridge as rb
+from services.imaging import roman_slitless_wrapper as rw
 
 # A 0.2 x 0.2 deg detector footprint centred on (10.0, 20.0).
 SQUARE = "POLYGON ICRS 9.894 19.9 10.106 19.9 10.106 20.1 9.894 20.1"

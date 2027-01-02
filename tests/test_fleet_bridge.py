@@ -7,7 +7,7 @@ import csv
 import io
 import json
 
-import fleet_bridge
+from services.classifiers import fleet_bridge
 
 PHOT_COLUMNS = ["mjd", "filter", "mag", "magerr", "limiting_mag"]
 

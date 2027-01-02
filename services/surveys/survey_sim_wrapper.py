@@ -1,29 +1,35 @@
-"""
-ALMA wrapper — runs inside the ALMA runtime image on an OSG worker.
+"""survey-sim wrapper — runs inside the survey-sim container on an OSG worker.
 
-Contract (same as ngsf_wrapper):
+Contract (same as astranet_wrapper / jax_snana_wrapper):
+- Pins RAYON_NUM_THREADS to OSG_NUM_CPUS before importing survey_sim so Rayon
+  does not oversubscribe the Condor slot and trigger a hold.
 - Reads ``inputs.json`` from cwd (staged by HTCondor file transfer).
-- Reduces the staged ALMA products via ``alma_bridge`` (shipped alongside).
+- Runs ``survey_sim_bridge.run_from_skyportal_inputs``.
 - Bundles the result as SkyPortal's analysis-callback JSON
-  ``{status, message, analysis: {results, plots, annotations}}``; the
-  plots are the moment-0 map and the extracted spectrum for each cube.
+  ``{status, message, analysis: {results, annotations}}``.
 - Optionally PUTs the bundle to ``$OSDF_OUTPUT_URL``; always writes it to stdout
   so the plugin's poller can scrape it.
 """
 
 from __future__ import annotations
 
-import base64
 import json
 import os
 import sys
 import traceback
+import urllib.request
 from pathlib import Path
 
 try:
-    import requests  # only needed for OSDF upload; bare workers may lack it
+    import requests
 except ImportError:
     requests = None
+
+
+def _pin_rayon_threads() -> None:
+    cpus = os.environ.get("OSG_NUM_CPUS")
+    if cpus:
+        os.environ.setdefault("RAYON_NUM_THREADS", str(cpus))
 
 
 def load_inputs(path: Path = Path("inputs.json")) -> dict:
@@ -31,10 +37,18 @@ def load_inputs(path: Path = Path("inputs.json")) -> dict:
 
 
 def run(inputs: dict) -> dict:
-    from alma_bridge import run_from_skyportal_inputs  # shipped per-job
+    _pin_rayon_threads()
+    try:
+        from .survey_sim_bridge import run_from_skyportal_inputs
+    except ImportError:
+        from survey_sim_bridge import run_from_skyportal_inputs  # shipped per-job
 
-    resource_id = inputs.get("resource_id") or (inputs.get("obj") or {}).get("id") or "obj"
-    return run_from_skyportal_inputs(inputs, resource_id=resource_id, work_dir=".")
+    resource_id = (
+        inputs.get("resource_id")
+        or (inputs.get("gcn_event") or {}).get("dateobs")
+        or (inputs.get("analysis_parameters") or {}).get("obj_id")
+    )
+    return run_from_skyportal_inputs(inputs, resource_id=resource_id, workdir=Path("."))
 
 
 def bundle_for_skyportal(result: dict) -> dict:
@@ -42,28 +56,17 @@ def bundle_for_skyportal(result: dict) -> dict:
     if result.get("status") == "failure":
         return {
             "status": "failure",
-            "message": result.get("message", "ALMA reduction failed"),
+            "message": result.get("message", "survey-sim failed"),
             "analysis": {},
         }
-
     analysis: dict = {}
     if result.get("results") is not None:
-        # "json" format: the object itself, not a base64 string.
         analysis["results"] = {"format": "json", "data": result["results"]}
-
-    plots = []
-    for path in result.get("plot_files") or []:
-        png = Path(path)
-        if png.exists():
-            plots.append({"format": "png", "data": base64.b64encode(png.read_bytes()).decode()})
-    if plots:
-        analysis["plots"] = plots
-
     if result.get("annotations"):
         analysis["annotations"] = result["annotations"]
     return {
         "status": "success",
-        "message": result.get("message", "ALMA reduction complete"),
+        "message": result.get("message", "survey-sim complete"),
         "analysis": analysis,
     }
 
@@ -81,16 +84,18 @@ def upload(bundle: dict) -> bool:
     output_url = os.environ.get("OSDF_OUTPUT_URL")
     if not output_url:
         return False
-    if requests is None:
-        print("warning: requests unavailable; skipping OSDF upload", file=sys.stderr)
-        return False
     token = _bearer()
     headers = {"Content-Type": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    r = requests.put(output_url, data=json.dumps(bundle), headers=headers, timeout=300)
-    r.raise_for_status()
-    return True
+    body = json.dumps(bundle).encode()
+    if requests is not None:
+        r = requests.put(output_url, data=body, headers=headers, timeout=300)
+        r.raise_for_status()
+        return True
+    req = urllib.request.Request(output_url, data=body, headers=headers, method="PUT")
+    with urllib.request.urlopen(req, timeout=300):
+        return True
 
 
 def main() -> int:
@@ -103,13 +108,11 @@ def main() -> int:
             "analysis": {},
             "_traceback": traceback.format_exc()[-2048:],
         }
-
     print(json.dumps(bundle))
     try:
         upload(bundle)
     except Exception as e:  # noqa: BLE001 — non-fatal; plugin can scrape stdout
         print(f"warning: OSDF upload failed: {e}", file=sys.stderr)
-
     return 0 if bundle["status"] == "success" else 1
 
 

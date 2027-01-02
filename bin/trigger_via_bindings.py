@@ -23,7 +23,7 @@ from pathlib import Path
 def parse_args():
     p = argparse.ArgumentParser()
     p.add_argument("--inputs", default="examples/dry_run_inputs.json")
-    p.add_argument("--wrapper", default="fiesta_wrapper.py")
+    p.add_argument("--wrapper", default="services/lightcurves/fiesta_wrapper.py")
     p.add_argument("--project", default="IGWN", help="HTCondor +ProjectName tag")
     p.add_argument("--poll", action="store_true", help="block until completion + print bundle")
     p.add_argument("--poll-seconds", type=int, default=10)

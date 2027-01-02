@@ -1,12 +1,12 @@
 """
-NGSF wrapper — runs inside the NGSF runtime image on an OSG worker.
+ALMA wrapper — runs inside the ALMA runtime image on an OSG worker.
 
-Contract (same as periodfind_wrapper):
+Contract (same as ngsf_wrapper):
 - Reads ``inputs.json`` from cwd (staged by HTCondor file transfer).
-- Runs a spectral classification via ``ngsf_bridge`` (shipped alongside this file).
+- Reduces the staged ALMA products via ``alma_bridge`` (shipped alongside).
 - Bundles the result as SkyPortal's analysis-callback JSON
   ``{status, message, analysis: {results, plots, annotations}}``; the
-  annotations carry the best-match type, redshift and chi2/dof.
+  plots are the moment-0 map and the extracted spectrum for each cube.
 - Optionally PUTs the bundle to ``$OSDF_OUTPUT_URL``; always writes it to stdout
   so the plugin's poller can scrape it.
 """
@@ -31,9 +31,12 @@ def load_inputs(path: Path = Path("inputs.json")) -> dict:
 
 
 def run(inputs: dict) -> dict:
-    from ngsf_bridge import run_from_skyportal_inputs  # shipped per-job
+    try:
+        from .alma_bridge import run_from_skyportal_inputs
+    except ImportError:
+        from alma_bridge import run_from_skyportal_inputs  # shipped per-job
 
-    resource_id = inputs.get("resource_id", "obj")
+    resource_id = inputs.get("resource_id") or (inputs.get("obj") or {}).get("id") or "obj"
     return run_from_skyportal_inputs(inputs, resource_id=resource_id, work_dir=".")
 
 
@@ -42,7 +45,7 @@ def bundle_for_skyportal(result: dict) -> dict:
     if result.get("status") == "failure":
         return {
             "status": "failure",
-            "message": result.get("message", "NGSF failed"),
+            "message": result.get("message", "ALMA reduction failed"),
             "analysis": {},
         }
 
@@ -61,17 +64,9 @@ def bundle_for_skyportal(result: dict) -> dict:
 
     if result.get("annotations"):
         analysis["annotations"] = result["annotations"]
-    # Top-level so SkyPortal surfaces it for the spectrum-plot overlay (mirrors
-    # how fiesta emits model_lightcurve).
-    if result.get("model_spectrum"):
-        analysis["model_spectrum"] = result["model_spectrum"]
-    if result.get("model_spectrum_summary"):
-        analysis["model_spectrum_summary"] = result["model_spectrum_summary"]
-    if result.get("model_spectrum_source"):
-        analysis["model_spectrum_source"] = result["model_spectrum_source"]
     return {
         "status": "success",
-        "message": result.get("message", "NGSF complete"),
+        "message": result.get("message", "ALMA reduction complete"),
         "analysis": analysis,
     }
 

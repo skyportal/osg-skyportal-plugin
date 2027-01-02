@@ -278,7 +278,10 @@ def _fetch_strain(ifo: str, start: float, end: float, sample_rate: int, params: 
     if source in ("gwdatafind", "osdf", "igwn"):
         from pycbc.frame import read_frame
 
-        import igwn_strain  # shipped per-job
+        try:
+            from . import igwn_strain
+        except ImportError:
+            import igwn_strain  # shipped per-job
 
         frametype = igwn_strain.per_ifo(params, "frametype", "{ifo}_HOFT_C00", ifo)
         channel = igwn_strain.per_ifo(params, "channel", "{ifo}:GDS-CALIB_STRAIN", ifo)

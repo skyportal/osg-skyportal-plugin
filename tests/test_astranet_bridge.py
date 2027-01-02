@@ -6,7 +6,7 @@ import io
 
 import pytest
 
-import astranet_bridge as ab
+from services.spectroscopy import astranet_bridge as ab
 
 SPECTRA_COLUMNS = ["observed_at", "wavelengths", "fluxes", "origin"]
 

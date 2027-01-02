@@ -27,7 +27,7 @@ def parse_args():
     p = argparse.ArgumentParser()
     p.add_argument("--project", default="UMN_Coughlin", help="+ProjectName tag (empty = omit)")
     p.add_argument("--image", default="", help="Apptainer image; empty = bare worker")
-    p.add_argument("--wrapper", default="fiesta_wrapper.py")
+    p.add_argument("--wrapper", default="services/lightcurves/fiesta_wrapper.py")
     p.add_argument("--poll-seconds", type=int, default=30)
     p.add_argument("--timeout-seconds", type=int, default=600)
     return p.parse_args()

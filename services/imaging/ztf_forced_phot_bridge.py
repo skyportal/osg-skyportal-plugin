@@ -26,15 +26,26 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
-from roman_forced_phot_bridge import (
-    EDGE_MARGIN_DEG,
-    NJY_ZP,
-    edge_distance,
-    measure_bands,
-    parse_dates,
-    report,
-)
-from roman_slitless_bridge import _list, _number, source_position
+try:
+    from .roman_forced_phot_bridge import (
+        EDGE_MARGIN_DEG,
+        NJY_ZP,
+        edge_distance,
+        measure_bands,
+        parse_dates,
+        report,
+    )
+    from .roman_slitless_bridge import _list, _number, source_position
+except ImportError:
+    from roman_forced_phot_bridge import (  # shipped per-job
+        EDGE_MARGIN_DEG,
+        NJY_ZP,
+        edge_distance,
+        measure_bands,
+        parse_dates,
+        report,
+    )
+    from roman_slitless_bridge import _list, _number, source_position  # shipped per-job
 
 IRSA = "https://irsa.ipac.caltech.edu"
 FILTERS = {"zg": "ztfg", "zr": "ztfr", "zi": "ztfi"}

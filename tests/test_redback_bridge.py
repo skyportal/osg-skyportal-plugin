@@ -10,7 +10,7 @@ import pytest
 # install (neither touches redback_jax -- only the fit/overlay paths do).
 sys.modules.setdefault("redback_jax", types.ModuleType("redback_jax"))
 
-import redback_bridge  # noqa: E402
+from services.lightcurves import redback_bridge  # noqa: E402
 
 MODELS = ["arnett", "magnetar", "magnetar_nickel", "shock_cooling"]
 

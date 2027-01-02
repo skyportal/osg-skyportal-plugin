@@ -5,7 +5,7 @@ DB fetch itself needs a live SkyPortal and is exercised there, not here."""
 import base64
 import gzip
 
-import oracle_staging
+from services.classifiers import oracle_staging
 
 
 def test_latest_alert_picks_highest_jd():

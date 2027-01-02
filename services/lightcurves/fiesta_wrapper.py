@@ -94,9 +94,15 @@ def run_fit(inputs: dict) -> dict:
 
     backend = str(params.get("backend", "fiesta")).strip().lower()
     if backend == "redback":
-        from redback_bridge import run_from_skyportal_inputs  # shipped per-job
+        try:
+            from .redback_bridge import run_from_skyportal_inputs
+        except ImportError:
+            from redback_bridge import run_from_skyportal_inputs  # shipped per-job
     else:
-        from fiesta_bridge import run_from_skyportal_inputs  # shipped per-job
+        try:
+            from .fiesta_bridge import run_from_skyportal_inputs
+        except ImportError:
+            from fiesta_bridge import run_from_skyportal_inputs  # shipped per-job
 
     inputs = _materialize_inputs(inputs)
     resource_id = inputs.get("resource_id", "obj")
@@ -208,7 +214,10 @@ def main() -> int:
         n_det_pre = None
         if not dry_run:
             try:
-                from fiesta_bridge import count_detections
+                try:
+                    from .fiesta_bridge import count_detections
+                except ImportError:
+                    from fiesta_bridge import count_detections  # shipped per-job
 
                 n_det_pre = count_detections(_materialize_inputs({**inputs}))
             except Exception:  # noqa: BLE001 — on any read issue, take the normal path

@@ -1,7 +1,7 @@
 """Pure-logic tests for flare_staging (no DB): the opt-in gate and best-effort
 guards. The in-process BOOM fetch needs a live SkyPortal and is exercised there."""
 
-import flare_staging
+from services.classifiers import flare_staging
 
 
 def test_disabled_by_default(tmp_path):
@@ -34,6 +34,6 @@ def test_nearest_picks_first_present_catalog():
 
 
 def test_context_file_matches_bridge():
-    import flare_bridge
+    from services.classifiers import flare_bridge
 
     assert flare_staging.CONTEXT_FILE == flare_bridge.CONTEXT_FILE

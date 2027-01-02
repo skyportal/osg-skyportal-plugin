@@ -1,14 +1,15 @@
-"""
-mosfit wrapper — runs inside the mosfit runtime image on an OSG worker.
+"""pygrb wrapper — runs inside the pycbc runtime image on an OSG worker.
 
-Contract (same as fiesta_wrapper):
+Contract (same as fiesta_wrapper/mosfit_wrapper):
 - Reads ``inputs.json`` from cwd (staged by HTCondor file transfer).
-- Runs a MOSFiT fit via ``mosfit_bridge`` (shipped alongside this file).
+- Runs a coherent GW targeted search via ``pygrb_bridge`` (shipped alongside).
 - Bundles the result as SkyPortal's analysis-callback JSON
-  ``{status, message, analysis: {model_name, model_lightcurve, posterior_samples,
-  n_detections, results, plots}}`` — the same overlay contract as fiesta.
+  ``{status, message, analysis: {model_name, results, plots}}``.
 - Optionally PUTs the bundle to ``$OSDF_OUTPUT_URL``; always writes it to stdout
   so the plugin's poller can scrape it.
+
+Unlike the light-curve wrappers there is no photometry to materialize: the inputs
+are a trigger time, sky position, and detector list.
 """
 
 from __future__ import annotations
@@ -30,60 +31,39 @@ def load_inputs(path: Path = Path("inputs.json")) -> dict:
     return json.loads(path.read_text())
 
 
-def _materialize_inputs(inputs: dict) -> dict:
-    """SkyPortal sends photometry/redshift as CSV content; write inline CSV to
-    files so the bridge reads them via astropy as paths."""
-    for key, fname in (("photometry", "photometry.csv"), ("redshift", "redshift.csv")):
-        val = inputs.get(key)
-        if isinstance(val, str) and "\n" in val:
-            path = Path(fname)
-            path.write_text(val)
-            inputs[key] = str(path)
-    return inputs
-
-
 def run(inputs: dict) -> dict:
-    from mosfit_bridge import run_from_skyportal_inputs  # shipped per-job
+    try:
+        from .pygrb_bridge import run_from_skyportal_inputs
+    except ImportError:
+        from pygrb_bridge import run_from_skyportal_inputs  # shipped per-job
 
-    inputs = _materialize_inputs(inputs)
     resource_id = inputs.get("resource_id", "obj")
     return run_from_skyportal_inputs(inputs, resource_id=resource_id)
 
 
 def bundle_for_skyportal(result: dict) -> dict:
-    """Pack the bridge output into SkyPortal's analysis-callback schema, carrying
-    the per-filter model light curve + posterior samples through for the overlay
-    and corner plot (same shape fiesta produces)."""
+    """Pack the bridge output into SkyPortal's analysis-callback schema: the JSON
+    result blob (coherent SNR, best GPS, per-detector peaks) plus the trigger-
+    distribution plot."""
     if result.get("status") == "failure":
         return {
             "status": "failure",
-            "message": result.get("message", "mosfit failed"),
+            "message": result.get("message", "pygrb failed"),
             "analysis": {},
         }
 
-    analysis: dict = {}
-    # Model name so SkyPortal labels the overlay by the fitted model, not the
-    # generic analysis-service name.
-    if result.get("source"):
-        analysis["model_name"] = result["source"]
+    analysis: dict = {"model_name": result.get("source", "pygrb")}
     result_file = result.get("json_result_file")
     if result_file and Path(result_file).exists():
-        # "json" format expects the object itself, not a base64 string.
         analysis["results"] = {"format": "json", "data": json.loads(Path(result_file).read_text())}
     plot_file = result.get("plot_file")
     if plot_file and Path(plot_file).exists():
         analysis["plots"] = [
             {"format": "png", "data": base64.b64encode(Path(plot_file).read_bytes()).decode()}
         ]
-    if result.get("model_lightcurve"):
-        analysis["model_lightcurve"] = result["model_lightcurve"]
-    if result.get("posterior_samples"):
-        analysis["posterior_samples"] = result["posterior_samples"]
-    if result.get("n_detections") is not None:
-        analysis["n_detections"] = result["n_detections"]
     return {
         "status": "success",
-        "message": result.get("message", "fit complete"),
+        "message": result.get("message", "pygrb search complete"),
         "analysis": analysis,
     }
 

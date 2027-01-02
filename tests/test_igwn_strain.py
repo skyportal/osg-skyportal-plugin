@@ -5,7 +5,7 @@ mocked here; the real fetch is exercised on a live OSG submit."""
 import json
 import subprocess
 
-import igwn_strain
+from services.gw import igwn_strain
 
 
 def test_find_osdf_urls_in_process_when_gwdatafind_importable(monkeypatch):

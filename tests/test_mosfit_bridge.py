@@ -5,7 +5,7 @@ here we cover the plugin-specific pure helpers: ZTF band mapping, upper-limit
 selection, and parameter merging.
 """
 
-import mosfit_bridge
+from services.lightcurves import mosfit_bridge
 
 
 def test_band_tags_maps_ztf_to_instrument():
