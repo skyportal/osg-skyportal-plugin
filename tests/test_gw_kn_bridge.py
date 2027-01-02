@@ -623,3 +623,48 @@ def test_pack_em_data_and_cached_prewarm_and_batch_reuse(tmp_path):
         compile_times.append((out["joint"].time_compile, out["kn_only"].time_compile))
     assert compile_times[1][0] < 0.2
     assert compile_times[1][1] < 0.2
+
+
+def test_batch_drops_unsupported_fiesta_filters(tmp_path, monkeypatch):
+    """A stray unsupported filter on one candidate must not poison batch_filters."""
+    pytest.importorskip("fiesta.utils")
+    seen_batch_filters: list[tuple[str, ...] | None] = []
+
+    def _fake_load(params, outdir):
+        return {"trigger_gps": 1187008882.43, "detectors": ["H1", "L1"]}
+
+    def _fake_run(
+        sub_payload, *, outdir=None, resource_id="obj", seed=1, _gw_data=None, _batch_filters=None
+    ):
+        seen_batch_filters.append(_batch_filters)
+        return {
+            "status": "success",
+            "message": "ok",
+            "log_bayes_factor": 1.0,
+            "posterior_medians": {"d_L": 42.0},
+            "n_detections": 2,
+        }
+
+    monkeypatch.setattr(gw_kn_bridge, "_load_gw_fd", _fake_load)
+    monkeypatch.setattr(gw_kn_bridge, "run_from_skyportal_inputs", _fake_run)
+
+    phot_with_xrt = (
+        "mjd,filter,mag,magerr\n"
+        "57983.5,ztfg,17.5,0.1\n"
+        "57984.5,ztfr,18.2,0.1\n"
+        "57984.6,swiftxrt,19.0,0.2\n"
+    )
+    phot_clean = "mjd,filter,mag,magerr\n57983.5,ztfg,18.0,0.1\n57984.5,ztfr,18.5,0.1\n"
+    payload = {
+        "analysis_parameters": {"trigger_time": 1187008882.43},
+        "candidates": [
+            {"resource_id": "ZTF_xrt", "ra": 197.45, "dec": -23.38, "photometry": phot_with_xrt},
+            {"resource_id": "ZTF_ok", "ra": 198.0, "dec": -22.5, "photometry": phot_clean},
+        ],
+    }
+    res = gw_kn_bridge.run_batch_from_skyportal_inputs(payload, outdir=tmp_path)
+    assert res["status"] == "success"
+    assert len(seen_batch_filters) == 2
+    for bf in seen_batch_filters:
+        assert bf == ("ztfg", "ztfr")
+        assert "swiftxrt" not in bf

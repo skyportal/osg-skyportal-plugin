@@ -24,9 +24,9 @@ RUN git clone https://github.com/speed-limits/gw-speed-limit.git /tmp/gw-speed-l
     uv pip install --system --break-system-packages --no-build-isolation --no-deps /tmp/gw-speed-limit \
  && rm -rf /tmp/gw-speed-limit
 
-# Bake the KN surrogates into the read-only image and verify both CPU + CUDA kernels built.
+# Bake the KN surrogate into the read-only image and verify both CPU + CUDA kernels built.
 RUN JAX_PLATFORMS=cpu python3 -c "from fiesta.surrogates.manage_surrogates import download_surrogate; \
-assert all(download_surrogate(m)[0] for m in ('Bu2025_MLP', 'Bu2026_MLP'))" \
+assert download_surrogate('Bu2026_MLP')[0]" \
  && JAX_PLATFORMS=cpu python3 -c "import fiesta, gwsl.kernels as k, jax, lalframe; \
 assert k.available('cpu') and k.available('CUDA'), (k.available('cpu'), k.available('CUDA')); \
 print('jax', jax.__version__, 'cpu:', k.available('cpu'), 'cuda:', k.available('CUDA'))"

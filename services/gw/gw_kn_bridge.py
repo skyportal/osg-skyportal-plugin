@@ -1474,8 +1474,15 @@ def run_from_skyportal_inputs(
         z_val = float(params["redshift"])
         fixed_z = z_val if z_val > 0 else None
 
-    em_data = load_event_data(str(data_path))
+    em_data = fiesta_bridge._drop_unsupported_filters(load_event_data(str(data_path)))
     data_filters = tuple(sorted(em_data.keys()))
+    if not data_filters:
+        return {
+            "status": "failure",
+            "message": "No filters supported by fiesta.",
+            "source": source,
+            "n_detections": 0,
+        }
     model_filters = (
         tuple(sorted(set(_batch_filters) | set(data_filters))) if _batch_filters else data_filters
     )
@@ -1668,7 +1675,9 @@ def run_batch_from_skyportal_inputs(
             dp, _, _, _ = fiesta_bridge._write_data_file(
                 {"photometry": cand["photometry"], "analysis_parameters": params}, p_dir
             )
-            all_filts.update(load_event_data(str(dp)).keys())
+            all_filts.update(
+                fiesta_bridge._drop_unsupported_filters(load_event_data(str(dp))).keys()
+            )
         if all_filts:
             batch_filters = tuple(sorted(all_filts))
     except Exception:  # noqa: BLE001 — optional optimization; fall back to per-candidate filters
