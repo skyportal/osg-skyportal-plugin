@@ -62,11 +62,14 @@ DEFAULTS: dict[str, Any] = {
     "m_c_min": 1.15,
     "m_c_max": 1.25,
     "q_min": 0.5,
-    "q_max": 1.0,
     "chi_max": 0.05,
     "lambda_max": 5000.0,
     "d_l_min": 1.0,
     "d_l_max": 300.0,
+    # SkyPortal truncates GCN dateobs to whole seconds, so allow +/-1 s by default
+    # and run gwsl's matched-filter search across that window to center the fiducial.
+    "t_c_window": 1.0,
+    "search_fiducial": True,
 }
 
 
@@ -355,6 +358,7 @@ def _strain_to_frequency_data(
     f_min: float,
     f_max: float,
     sample_rate: int,
+    post_trigger: float = 2.0,
 ) -> Any:
     """Window and FFT time-domain GW strain + Welch PSD into ``gwsl.data.FrequencyData``."""
     import numpy as np
@@ -362,7 +366,7 @@ def _strain_to_frequency_data(
     from scipy.signal import welch
     from scipy.signal.windows import tukey
 
-    t_start = trigger_gps + 2.0 - duration
+    t_start = trigger_gps + post_trigger - duration
     t_end = t_start + duration
     n_seg = int(round(duration * sample_rate))
     dt = 1.0 / sample_rate
@@ -390,9 +394,31 @@ def _strain_to_frequency_data(
     return FrequencyData(f, df, data_fd, psd_fd, t_start)
 
 
+def _weighted_median(values: Any, weights: Any) -> float:
+    """Weighted 50th percentile of 1D samples."""
+    import numpy as np
+
+    x = np.asarray(values, dtype=float)
+    w = np.asarray(weights, dtype=float)
+    if x.size == 0:
+        raise ValueError("cannot compute weighted median of empty array")
+    if x.size == 1:
+        return float(x[0])
+    order = np.argsort(x)
+    x_s = x[order]
+    w_s = w[order]
+    w_sum = float(np.sum(w_s))
+    if w_sum <= 0.0:
+        return float(np.median(x_s))
+    # Midpoint CDF matches unbiased weighted quantiles for both uniform and skewed weights.
+    cdf = (np.cumsum(w_s) - 0.5 * w_s) / w_sum
+    return float(np.interp(0.5, cdf, x_s))
+
+
 def _load_gw_fd(params: dict[str, Any], outdir: Path) -> dict[str, Any]:
     """Fetch GW strain once for a trigger and return FrequencyData + trigger metadata."""
-    from gwsl.prior import PUBLISHED, Bounds
+    from gwsl.prior import PUBLISHED, Bounds, lvk_bounds
+    from gwsl.search import search as gwsl_search
 
     data_source = str(params["data_source"]).strip().lower()
     f_ref = float(params["f_ref"])
@@ -400,31 +426,43 @@ def _load_gw_fd(params: dict[str, Any], outdir: Path) -> dict[str, Any]:
     default_ra = default_dec = None
 
     if data_source == "gwsl_catalogue":
-        from gwsl.data import load_event
+        from gwsl.calibration import event_calibration
+        from gwsl.data import frequency_domain, load_event
 
         event_name = str(params["event_name"])
         event = load_event(event_name)
-        fd = event.fd
+        fd = frequency_domain(event)
         detectors = list(event.detectors)
         trigger_gps = float(event.settings["trigger_time"])
         f_ref = float(event.settings.get("f_ref", f_ref))
         pub = PUBLISHED.get(event_name, {})
         default_ra = float(pub["ra"]) if "ra" in pub else None
         default_dec = float(pub["dec"]) if "dec" in pub else None
-        fiducial = dict(event.fiducial)
-        bounds = pub["bounds"]
-        lambda_max = float(pub["lambda_max"])
-        t_detectors_default = dict(event.t_detectors)
+        bounds = pub["bounds"] if "bounds" in pub else lvk_bounds(event.priors, trigger_gps)
+        lambda_max = float(pub.get("lambda_max", params["lambda_max"]))
+        t_window = max(abs(float(bounds.t_c[0])), abs(float(bounds.t_c[1]))) + 0.05
+        trig = gwsl_search(fd, detectors, trigger_gps - fd.t_start, f_ref, bounds, window=t_window)
+        fiducial = {
+            "M_c": float(params.get("fiducial_m_c", trig.M_c)),
+            "q": float(params.get("fiducial_q", trig.q)),
+            "chi_1": float(trig.chi),
+            "chi_2": float(trig.chi),
+            "lambda_1": 0.0,
+            "lambda_2": 0.0,
+        }
+        t_detectors_default = dict(trig.t_detectors)
         if _truthy(params.get("calibration", False)):
-            calibration_splines = event.calibration
+            calibration_splines = event_calibration(event)
     else:
         detectors = list(params["detectors"])
         trigger_gps = _to_gps(float(params["trigger_time"]), str(params["time_format"]))
         duration = float(params["duration"])
         psd_seconds = float(params["psd_seconds"])
         sample_rate = int(params["sample_rate"])
-        fetch_start = trigger_gps + 2.0 - max(duration, psd_seconds)
-        fetch_end = trigger_gps + 16.0
+        t_c_window = float(params["t_c_window"])
+        post_trigger = max(2.0, t_c_window + 1.0)
+        fetch_start = trigger_gps + post_trigger - max(duration, psd_seconds)
+        fetch_end = trigger_gps + max(16.0, post_trigger + 4.0)
         strain_by_det: dict[str, Any] = {}
 
         if data_source == "gwdatafind":
@@ -437,12 +475,16 @@ def _load_gw_fd(params: dict[str, Any], outdir: Path) -> dict[str, Any]:
             for det in detectors:
                 ft = igwn_strain.per_ifo(params, "frametype", "{ifo}_HOFT_C00", det)
                 ch = igwn_strain.per_ifo(params, "channel", "{ifo}:GDS-CALIB_STRAIN", det)
-                urls = igwn_strain.find_osdf_urls(
-                    det[0], ft, fetch_start, fetch_end, host=str(params["gwdatafind_host"])
+                local_files = igwn_strain.fetch_frames(
+                    det[0],
+                    ft,
+                    fetch_start,
+                    fetch_end,
+                    frame_dir,
+                    host=str(params["gwdatafind_host"]),
                 )
-                if not urls:
+                if not local_files:
                     continue
-                local_files = igwn_strain.fetch_osdf(urls, frame_dir)
                 strain_by_det[det] = TimeSeries.read(
                     local_files, ch, start=fetch_start, end=fetch_end
                 )
@@ -468,25 +510,45 @@ def _load_gw_fd(params: dict[str, Any], outdir: Path) -> dict[str, Any]:
             f_min=float(params["f_min"]),
             f_max=float(params["f_max"]),
             sample_rate=sample_rate,
+            post_trigger=post_trigger,
         )
-        mc_mid = 0.5 * (float(params["m_c_min"]) + float(params["m_c_max"]))
-        fiducial = {
-            "M_c": float(params.get("fiducial_m_c", mc_mid)),
-            "q": float(params.get("fiducial_q", 0.9)),
-            "chi_1": 0.0,
-            "chi_2": 0.0,
-            "lambda_1": 0.0,
-            "lambda_2": 0.0,
-        }
         bounds = Bounds(
             M_c=(float(params["m_c_min"]), float(params["m_c_max"])),
-            q=(float(params["q_min"]), float(params["q_max"])),
-            chi=(-float(params["chi_max"]), float(params["chi_max"])),
+            q_min=float(params["q_min"]),
+            a_max=float(params["chi_max"]),
             d_L=(float(params["d_l_min"]), float(params["d_l_max"])),
-            t_c=(-0.1, 0.1),
+            t_c=(-t_c_window, t_c_window),
         )
         lambda_max = float(params["lambda_max"])
-        t_detectors_default = None
+        if _truthy(params.get("search_fiducial", True)):
+            trig = gwsl_search(
+                fd,
+                detectors,
+                trigger_gps - fd.t_start,
+                f_ref,
+                bounds,
+                window=t_c_window + 0.05,
+            )
+            fiducial = {
+                "M_c": float(params.get("fiducial_m_c", trig.M_c)),
+                "q": float(params.get("fiducial_q", trig.q)),
+                "chi_1": float(trig.chi),
+                "chi_2": float(trig.chi),
+                "lambda_1": 0.0,
+                "lambda_2": 0.0,
+            }
+            t_detectors_default = dict(trig.t_detectors)
+        else:
+            mc_mid = 0.5 * (float(params["m_c_min"]) + float(params["m_c_max"]))
+            fiducial = {
+                "M_c": float(params.get("fiducial_m_c", mc_mid)),
+                "q": float(params.get("fiducial_q", 0.9)),
+                "chi_1": 0.0,
+                "chi_2": 0.0,
+                "lambda_1": 0.0,
+                "lambda_2": 0.0,
+            }
+            t_detectors_default = None
 
     return {
         "fd": fd,
@@ -537,11 +599,9 @@ def _build_gw_for_sky(
 
     gmst = sidereal_time(trigger_gps)
     t_trigger = trigger_gps - fd.t_start
-    if (
-        gw_data["t_detectors_default"] is not None
-        and ra_rad == gw_data["default_ra"]
-        and dec_rad == gw_data["default_dec"]
-    ):
+    if gw_data["t_detectors_default"] is not None:
+        # Arrival times from gwsl's matched-filter search stay valid for every candidate sky
+        # position because each detector's peak is already measured in the data.
         t_detectors = dict(gw_data["t_detectors_default"])
     else:
         t_detectors = {}
@@ -799,9 +859,7 @@ def run_from_skyportal_inputs(
     posterior_samples = {
         k: [round(float(np.asarray(joint.samples[k])[i]), 5) for i in draw_idx] for k in pkeys
     }
-    posterior_medians = {
-        k: float(np.sum(w * np.asarray(joint.samples[k], dtype=float))) for k in pkeys
-    }
+    posterior_medians = {k: _weighted_median(joint.samples[k], w) for k in pkeys}
 
     log_bf = None
     log_bf_err = None

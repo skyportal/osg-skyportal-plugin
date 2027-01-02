@@ -20,9 +20,10 @@ From: nvidia/cuda:12.6.3-devel-ubuntu24.04
         "jax[cuda12]" fiestaem blackjax "ripplegw>=0.4" gwdatafind gwpy \
         scikit-build-core ninja
 
-    # Build gw-speed-limit with portable CPU (-march=native off) and CUDA kernels
-    # targeting Turing through Hopper GPUs (sm_75/80/86/89/90).
-    git clone --depth 1 https://github.com/speed-limits/gw-speed-limit.git /tmp/gw-speed-limit
+    # Build gw-speed-limit at a pinned commit with portable CPU (-march=native off)
+    # and CUDA kernels targeting Turing through Hopper GPUs (sm_75/80/86/89/90).
+    git clone https://github.com/speed-limits/gw-speed-limit.git /tmp/gw-speed-limit
+    git -C /tmp/gw-speed-limit checkout e3c8b07de08cd599b5a4517e0c8cee3bb756872b
     CMAKE_ARGS="-DGWSL_CUDA=ON -DGWSL_NATIVE=OFF -DCMAKE_CXX_STANDARD=17 -DCMAKE_CUDA_ARCHITECTURES=75;80;86;89;90" \
         uv pip install --system --break-system-packages --no-build-isolation --no-deps /tmp/gw-speed-limit
     rm -rf /tmp/gw-speed-limit

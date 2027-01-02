@@ -302,3 +302,201 @@ def test_main_wrapper_spec_and_gpu_submit(plugin_cfg, last_submit_desc):
     assert "gw-kn-gpu:latest" in desc["+SingularityImage"]
     assert "JAX_COMPILATION_CACHE_DIR=prewarmed_jax_cache" in desc["environment"]
     assert str(cache_dir.resolve()) in desc["transfer_input_files"]
+
+
+def test_weighted_median_differs_from_mean_on_skewed_samples():
+    np = pytest.importorskip("numpy")
+
+    # Heavy outlier at 100 pulls weighted mean to ~20.8, while weighted median stays at 1.0.
+    samples = np.array([1.0, 1.0, 1.0, 100.0])
+    weights = np.array([0.3, 0.3, 0.2, 0.2])
+    mean = float(np.sum(weights * samples))
+    med = gw_kn_bridge._weighted_median(samples, weights)
+    assert mean > 20.0
+    assert med == pytest.approx(1.0)
+
+    # Shuffled equal-split weights: midpoint CDF places the median right at 15.0.
+    med2 = gw_kn_bridge._weighted_median([20.0, 10.0], [0.5, 0.5])
+    assert med2 == pytest.approx(15.0)
+    # Shuffled unimodal weights: median lands on the mode at 20.0.
+    med3 = gw_kn_bridge._weighted_median([30.0, 10.0, 20.0], [0.25, 0.25, 0.5])
+    assert med3 == pytest.approx(20.0)
+
+
+def test_igwn_strain_fetch_frames_signature_matches_bridge():
+    import inspect
+
+    import igwn_strain
+
+    sig = inspect.signature(igwn_strain.fetch_frames)
+    bound = sig.bind("H", "H1_HOFT_C00", 1187008000.0, 1187009000.0, Path("/tmp"), host="h")
+    assert bound.arguments["observatory"] == "H"
+    assert bound.arguments["frametype"] == "H1_HOFT_C00"
+    assert not hasattr(igwn_strain, "fetch_osdf")
+
+
+def test_real_gwsl_catalogue_event_and_rounded_dateobs_bounds(tmp_path, monkeypatch):
+    """Exercise real gwsl.data.Event, frequency_domain, Bounds, search, and CompiledLikelihood."""
+    np = pytest.importorskip("numpy")
+    gwsl_data = pytest.importorskip("gwsl.data")
+    gwsl_prior = pytest.importorskip("gwsl.prior")
+    gwsl_inj = pytest.importorskip("gwsl.injections")
+    gwsl_wf = pytest.importorskip("gwsl.waveforms")
+    gwsl_det = pytest.importorskip("gwsl.detectors")
+    jnp = pytest.importorskip("jax.numpy")
+
+    rate = 2048.0
+    duration = 16.0
+    n_tot = int(64 * rate)
+    true_gps = 1187008882.43
+    t_start_arr = true_gps - 48.0
+    rng = np.random.default_rng(17)
+
+    # Construct a real gwsl.data.Event (no HF download) and run the gwsl_catalogue path.
+    f_psd, s_h1 = gwsl_inj.design_psd("H1")
+    _, s_l1 = gwsl_inj.design_psd("L1")
+    strain = {
+        "H1": (rng.normal(0.0, 1e-21, size=n_tot), t_start_arr, rate),
+        "L1": (rng.normal(0.0, 1e-21, size=n_tot), t_start_arr, rate),
+    }
+    psd = {"H1": (f_psd, s_h1), "L1": (f_psd, s_l1)}
+    settings = {
+        "detectors": ["H1", "L1"],
+        "trigger_time": true_gps,
+        "duration": duration,
+        "post_trigger_duration": 2.0,
+        "tukey_roll_off": 0.4,
+        "f_min": {"H1": 30.0, "L1": 30.0},
+        "f_max": {"H1": 512.0, "L1": 512.0},
+        "f_ref": 20.0,
+    }
+    real_event = gwsl_data.Event(
+        name="GW170817",
+        detectors=["H1", "L1"],
+        strain=strain,
+        psd=psd,
+        settings=settings,
+        priors={},
+        info={"simulated": True},
+        calibration={},
+    )
+    monkeypatch.setattr(gwsl_data, "load_event", lambda name: real_event)
+
+    cat_params = gw_kn_bridge._params({"analysis_parameters": {"event_name": "GW170817"}})
+    gw_data_cat = gw_kn_bridge._load_gw_fd(cat_params, tmp_path)
+    assert isinstance(gw_data_cat["fd"], gwsl_data.FrequencyData)
+    assert isinstance(gw_data_cat["bounds"], gwsl_prior.Bounds)
+    gw_like, coords, ra_rad, dec_rad, _meta = gw_kn_bridge._build_gw_for_sky(
+        gw_data_cat, cat_params, None, None
+    )
+    assert math.isfinite(ra_rad) and math.isfinite(dec_rad)
+    assert hasattr(gw_like, "with_shift")
+    assert coords is not None
+
+    # Exercise the non-catalogue Bounds + search path with a whole-second SkyPortal dateobs
+    # ("2017-08-17T12:41:04" -> 1187008882.0 vs true signal at 1187008882.43, +0.43 s offset).
+    rounded_params = gw_kn_bridge._params(
+        {
+            "ra": 197.450374,
+            "dec": -23.381495,
+            "analysis_parameters": {
+                "data_source": "gwosc",
+                "detectors": ["H1", "L1"],
+                "gcn_dateobs": "2017-08-17T12:41:04",
+                "duration": duration,
+                "psd_seconds": 32.0,
+                "sample_rate": int(rate),
+                "f_min": 30.0,
+                "f_max": 512.0,
+            },
+        }
+    )
+    assert rounded_params["trigger_time"] == pytest.approx(1187008882.0, abs=1e-3)
+
+    # Inject a loud BNS signal at true_gps (+0.43 s after the rounded trigger) into time domain.
+    freqs = np.fft.rfftfreq(n_tot, d=1.0 / rate)
+    band = (freqs >= 30.0) & (freqs <= 512.0)
+    hp, hc = gwsl_wf.phenomd_nrtidalv2(
+        jnp.asarray(freqs[band]), 1.1975, 0.9, 0.0, 0.0, 300.0, 400.0, 20.0, 0.4, 20.0
+    )
+    gmst = gwsl_det.sidereal_time(true_gps)
+    ra_r, dec_r = math.radians(197.450374), math.radians(-23.381495)
+
+    class _FakeRate:
+        def __init__(self, val):
+            self.value = val
+
+    class _FakeTS:
+        def __init__(self, vals, t0, fs):
+            self.value = np.asarray(vals, dtype=float)
+            self._t0 = t0
+            self.sample_rate = _FakeRate(fs)
+
+        def crop(self, start, end):
+            i0 = int(round((start - self._t0) * self.sample_rate.value))
+            i1 = int(round((end - self._t0) * self.sample_rate.value))
+            return _FakeTS(self.value[i0:i1], start, self.sample_rate.value)
+
+    ts_map = {}
+    for det in ("H1", "L1"):
+        fp, fc, delay = gwsl_det.response(gwsl_det.detector(det), ra_r, dec_r, 0.5, gmst)
+        h_band = np.array(
+            gwsl_det.project(
+                jnp.asarray(freqs[band]),
+                np.array(hp),
+                np.array(hc),
+                float(fp),
+                float(fc),
+                true_gps - t_start_arr + float(delay),
+            ),
+            dtype=complex,
+        )
+        spec = np.zeros(freqs.size, dtype=complex)
+        spec[band] = h_band
+        sig_td = np.fft.irfft(spec, n=n_tot) * rate
+        ts_map[det] = _FakeTS(sig_td + rng.normal(0.0, 1e-22, size=n_tot), t_start_arr, rate)
+
+    import sys
+    import types
+
+    fake_ts_cls = types.SimpleNamespace(
+        fetch_open_data=staticmethod(lambda det, s, e, cache=True: ts_map[det])
+    )
+    fake_gwpy_ts = types.ModuleType("gwpy.timeseries")
+    fake_gwpy_ts.TimeSeries = fake_ts_cls
+    fake_gwpy = types.ModuleType("gwpy")
+    fake_gwpy.timeseries = fake_gwpy_ts
+    monkeypatch.setitem(sys.modules, "gwpy", fake_gwpy)
+    monkeypatch.setitem(sys.modules, "gwpy.timeseries", fake_gwpy_ts)
+
+    gw_data_r = gw_kn_bridge._load_gw_fd(rounded_params, tmp_path)
+    assert gw_data_r["bounds"].t_c[0] < 0.43 < gw_data_r["bounds"].t_c[1]
+    t_expected_h1 = (
+        true_gps
+        - gw_data_r["fd"].t_start
+        + float(gwsl_det.response(gwsl_det.detector("H1"), ra_r, dec_r, 0.5, gmst)[2])
+    )
+    # Coarse template bank (~1% M_c spacing) lands well within gwsl's SHIFT_MAX = 0.05 s.
+    assert abs(gw_data_r["t_detectors_default"]["H1"] - t_expected_h1) < 0.05
+    gw_like_r, _coords_r, _, _, _ = gw_kn_bridge._build_gw_for_sky(
+        gw_data_r, rounded_params, ra_r, dec_r
+    )
+    ll_val = float(
+        gw_like_r(
+            {
+                "M_c": 1.1975,
+                "q": 0.9,
+                "chi_1": 0.0,
+                "chi_2": 0.0,
+                "lambda_1": 300.0,
+                "lambda_2": 400.0,
+                "d_L": 20.0,
+                "iota": 0.4,
+                "ra": ra_r,
+                "dec": dec_r,
+                "psi": 0.5,
+                "t_c": 0.43,
+            }
+        )
+    )
+    assert math.isfinite(ll_val) and ll_val > 10.0
