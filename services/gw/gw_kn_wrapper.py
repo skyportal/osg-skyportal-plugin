@@ -180,6 +180,7 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--n-live", type=int, default=1024)
         p.add_argument("--n-delete", type=int, default=512)
         ns = p.parse_args(args)
+        os.environ["JAX_COMPILATION_CACHE_DIR"] = str(Path(ns.prewarm_cache).resolve())
         try:
             from .gw_kn_bridge import prewarm_jax_cache
         except ImportError:

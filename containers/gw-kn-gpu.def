@@ -1,5 +1,5 @@
 # Joint GW + kilonova GPU runtime: gw-speed-limit (compiled CPU + CUDA kernels)
-# + FIESTA (Bu2026_MLP / Bu2025_MLP baked) + gwdatafind/gwpy for IGWN strain.
+# + FIESTA (Bu2026_MLP baked) + gwdatafind/gwpy for IGWN strain.
 #
 #   apptainer build --fakeroot --mksquashfs-args "-processors 1" gw-kn-gpu.sif gw-kn-gpu.def
 #
@@ -28,10 +28,10 @@ From: nvidia/cuda:12.6.3-devel-ubuntu24.04
         uv pip install --system --break-system-packages --no-build-isolation --no-deps /tmp/gw-speed-limit
     rm -rf /tmp/gw-speed-limit
 
-    # Bake the KN surrogates into the read-only image.
-    python3 -c "from fiesta.surrogates.manage_surrogates import download_surrogate; download_surrogate('Bu2025_MLP'); download_surrogate('Bu2026_MLP')"
+    # Bake the KN surrogate into the read-only image and verify both CPU + CUDA kernels built.
+    JAX_PLATFORMS=cpu python3 -c "from fiesta.surrogates.manage_surrogates import download_surrogate; assert download_surrogate('Bu2026_MLP')[0]"
 
-    python3 -c "import fiesta, gwsl.kernels as k, jax, lalframe; print('jax', jax.__version__, 'cpu:', k.available('cpu'), 'cuda:', k.available('CUDA'))"
+    JAX_PLATFORMS=cpu python3 -c "import fiesta, gwsl.kernels as k, jax, lalframe; assert k.available('cpu') and k.available('CUDA'); print('jax', jax.__version__, 'cpu:', k.available('cpu'), 'cuda:', k.available('CUDA'))"
 
 %runscript
     exec python3 "$@"

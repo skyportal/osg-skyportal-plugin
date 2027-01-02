@@ -615,6 +615,554 @@ def _fetch_gw_stage(params: dict[str, Any], outdir: Path):
     return gw_like, coords, gw_data["trigger_gps"], ra_rad, dec_rad, meta
 
 
+_DET_BUCKET_MIN = 64
+_UL_BUCKET_MIN = 32
+_SURROGATE_CACHE: dict[tuple, Any] = {}
+_JOINT_SAMPLER_CACHE: dict[tuple, tuple[Any, Any]] = {}
+_KN_SAMPLER_CACHE: dict[tuple, tuple[Any, Any]] = {}
+
+
+class _AlreadyCompiled:
+    def __init__(self, compiled: Any):
+        self._compiled = compiled
+
+    def compile(self) -> Any:
+        return self._compiled
+
+
+class _CachingLowered:
+    def __init__(self, lowered: Any, cache: dict[tuple, Any], key: tuple):
+        self._lowered = lowered
+        self._cache = cache
+        self._key = key
+
+    def compile(self) -> Any:
+        compiled = self._lowered.compile()
+        self._cache[self._key] = compiled
+        return compiled
+
+
+class _CachedJit:
+    """In-process wrapper around a jax.jit callable for ``gwsl.de._compile``.
+
+    Reuses already-compiled XLA executables across candidates in the same process
+    (0 s recompile) while still calling ``.lower().compile()`` on cold starts so
+    ``JAX_COMPILATION_CACHE_DIR`` hits across separate jobs.
+    """
+
+    def __init__(self, fn: Any):
+        self._fn = fn
+        self._cache: dict[tuple, Any] = {}
+
+    def lower(self, *args: Any, **static: Any) -> Any:
+        key = (
+            tuple((getattr(a, "shape", ()), getattr(a, "dtype", type(a))) for a in args),
+            tuple(sorted(static.items())),
+        )
+        compiled = self._cache.get(key)
+        if compiled is not None:
+            return _AlreadyCompiled(compiled)
+        return _CachingLowered(self._fn.lower(*args, **static), self._cache, key)
+
+
+def _bucket_size(n: int, minimum: int) -> int:
+    size = minimum
+    while size < n:
+        size *= 2
+    return size
+
+
+def _get_surrogate(
+    source: str,
+    filters: tuple[str, ...],
+    surrogate_dir: str | None,
+    *,
+    single_precision: bool,
+) -> Any:
+    """Load and cache a FIESTA ``FluxSurrogate`` for ``(source, filters, precision)``."""
+    key = (source, surrogate_dir, tuple(filters), bool(single_precision))
+    model = _SURROGATE_CACHE.get(key)
+    if model is not None:
+        return model
+    from fiesta.models import FluxSurrogate
+
+    enable_x64 = _enable_x64_ctx()
+    with enable_x64(not single_precision):
+        model = FluxSurrogate(name=source, filters=list(filters), directory=surrogate_dir)
+    _SURROGATE_CACHE[key] = model
+    return model
+
+
+def _pack_em_data(
+    em_data: dict[str, Any],
+    filters: tuple[str, ...],
+    *,
+    trigger_mjd: float,
+    tmin: float,
+    tmax: float,
+    error_budget: float,
+    det_bucket: int | None = None,
+    ul_bucket: int | None = None,
+    dtype: Any = None,
+) -> tuple[Any, ...]:
+    """Pack multi-band photometry into fixed-shape padded JAX arrays with masks."""
+    import jax.numpy as jnp
+    import numpy as np
+
+    if dtype is None:
+        dtype = jnp.float32
+    np_dtype = np.float32 if dtype == jnp.float32 else np.float64
+
+    per_filt_det: list[tuple[Any, Any, Any]] = []
+    per_filt_ul: list[tuple[Any, Any]] = []
+    max_nd = 0
+    max_nu = 0
+    for filt in filters:
+        raw = em_data.get(filt)
+        if raw is None or len(raw) == 0:
+            per_filt_det.append((np.empty(0), np.empty(0), np.empty(0)))
+            per_filt_ul.append((np.empty(0), np.empty(0)))
+            continue
+        times, mags, errs = np.asarray(raw, dtype=float).T
+        rel_t = times - float(trigger_mjd)
+        in_win = (rel_t > float(tmin)) & (rel_t < float(tmax))
+        rel_t, mags, errs = rel_t[in_win], mags[in_win], errs[in_win]
+        if np.any(np.isneginf(errs) | np.isnan(errs)):
+            raise ValueError(f"Invalid magnitude uncertainties in filter {filt!r}")
+        is_ul = np.isposinf(errs)
+        nd = int(np.sum(~is_ul))
+        nu = int(np.sum(is_ul))
+        max_nd = max(max_nd, nd)
+        max_nu = max(max_nu, nu)
+        per_filt_det.append((rel_t[~is_ul], mags[~is_ul], errs[~is_ul]))
+        per_filt_ul.append((rel_t[is_ul], mags[is_ul]))
+
+    if max_nd == 0:
+        raise ValueError("No detections found in the data within [tmin, tmax].")
+
+    n_filt = len(filters)
+    n_det_pad = det_bucket or _bucket_size(max_nd, _DET_BUCKET_MIN)
+    n_ul_pad = ul_bucket or _bucket_size(max_nu, _UL_BUCKET_MIN)
+
+    t_det = np.ones((n_filt, n_det_pad), dtype=np_dtype)
+    mag_det = np.full((n_filt, n_det_pad), 20.0, dtype=np_dtype)
+    err_det = np.ones((n_filt, n_det_pad), dtype=np_dtype)
+    mask_det = np.zeros((n_filt, n_det_pad), dtype=bool)
+    t_ul = np.ones((n_filt, n_ul_pad), dtype=np_dtype)
+    mag_ul = np.full((n_filt, n_ul_pad), 22.0, dtype=np_dtype)
+    mask_ul = np.zeros((n_filt, n_ul_pad), dtype=bool)
+
+    for i, ((td, md, ed), (tu, mu)) in enumerate(zip(per_filt_det, per_filt_ul)):
+        if td.size:
+            t_det[i, : td.size] = td
+            mag_det[i, : md.size] = md
+            err_det[i, : ed.size] = ed
+            mask_det[i, : td.size] = True
+        if tu.size:
+            t_ul[i, : tu.size] = tu
+            mag_ul[i, : mu.size] = mu
+            mask_ul[i, : tu.size] = True
+
+    return (
+        jnp.asarray(t_det, dtype),
+        jnp.asarray(mag_det, dtype),
+        jnp.asarray(err_det, dtype),
+        jnp.asarray(mask_det),
+        jnp.asarray(t_ul, dtype),
+        jnp.asarray(mag_ul, dtype),
+        jnp.asarray(mask_ul),
+        jnp.asarray(float(error_budget), dtype),
+    )
+
+
+def _eval_padded_kn_ll(
+    kn_model: Any, filters: tuple[str, ...], theta: dict[str, Any], em_packed: tuple
+) -> Any:
+    """Evaluate FIESTA's exact Gaussian + upper-limit log-likelihood on dynamic padded arrays."""
+    import jax
+    import jax.numpy as jnp
+
+    times, mag_app = kn_model.predict(theta)
+    mag_grid = jnp.stack([mag_app[f] for f in filters], axis=0)
+    t_det, mag_det, err_det, mask_det, t_ul, mag_ul, mask_ul, err_budget = em_packed
+    mag_est_det = jax.vmap(
+        lambda t, m: jnp.interp(t, times, m, left="extrapolate", right="extrapolate")
+    )(t_det, mag_grid)
+    sigma = jnp.sqrt(err_det**2 + err_budget**2)
+    ll_det = jnp.sum(
+        jnp.where(
+            mask_det,
+            -0.5 * ((mag_det - mag_est_det) ** 2) / (sigma**2)
+            - 0.5 * jnp.log(2.0 * jnp.pi * sigma**2),
+            0.0,
+        )
+    )
+    mag_est_ul = jax.vmap(
+        lambda t, m: jnp.interp(t, times, m, left="extrapolate", right="extrapolate")
+    )(t_ul, mag_grid)
+    ll_ul = jnp.sum(
+        jnp.where(
+            mask_ul,
+            jax.scipy.stats.norm.logsf(mag_ul, mag_est_ul, err_budget),
+            0.0,
+        )
+    )
+    return ll_det + ll_ul
+
+
+def _get_cached_joint_latent_fns(
+    *,
+    source: str,
+    kn_model: Any,
+    filters: tuple[str, ...],
+    coupling: str,
+    gw_keys: tuple[str, ...],
+    kn_names: tuple[str, ...],
+    n_live: int,
+    n_delete: int,
+    max_iter: int,
+    gw_target: str,
+    gw_static_attrs: tuple[tuple[str, Any], ...],
+) -> tuple[_CachedJit, _CachedJit]:
+    """Return cached ``(run, density)`` with all event and candidate data dynamic."""
+    key = (
+        source,
+        filters,
+        coupling,
+        gw_keys,
+        kn_names,
+        int(n_live),
+        int(n_delete),
+        int(max_iter),
+        gw_target,
+        gw_static_attrs,
+    )
+    cached = _JOINT_SAMPLER_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    import types
+
+    import jax
+    import jax.numpy as jnp
+    from gwsl.latent import BLOCK, HEAD, N_BLOCKS, N_CANDIDATES, N_MODES, _sampler
+
+    try:
+        from .gw_kn_physics import couple_bns_ejecta, couple_extrinsic
+    except ImportError:
+        from gw_kn_physics import couple_bns_ejecta, couple_extrinsic  # shipped per-job
+
+    n_gw = len(gw_keys)
+    ndim = n_gw + len(kn_names)
+    mode_mask = [1.0 if k == "iota" else 0.0 for k in (*gw_keys, *kn_names)]
+    attrs_dict = dict(gw_static_attrs)
+    chart_stub = types.SimpleNamespace(ndim=ndim)
+
+    def _make_log_density(
+        gw_chart,
+        gw_arrays,
+        det_tensors,
+        det_weights,
+        sky_scalars,
+        chart_lo,
+        chart_width,
+        em_packed,
+        fixed_z,
+    ):
+        @jax.custom_batching.custom_vmap
+        def _gw_dens_point(u_gw):
+            out = jax.ShapeDtypeStruct((1,), jnp.float32)
+            return jax.ffi.ffi_call(gw_target, out, vmap_method="sequential")(
+                u_gw[None].astype(jnp.float32), gw_chart, *gw_arrays, **attrs_dict
+            )[0]
+
+        @_gw_dens_point.def_vmap
+        def _gw_dens_vmap(axis_size, in_batched, u_gw):
+            if not in_batched[0]:
+                u_gw = jnp.broadcast_to(u_gw, (axis_size,) + u_gw.shape)
+            out = jax.ShapeDtypeStruct((u_gw.shape[0],), jnp.float32)
+            return (
+                jax.ffi.ffi_call(gw_target, out, vmap_method="sequential")(
+                    u_gw.astype(jnp.float32), gw_chart, *gw_arrays, **attrs_dict
+                ),
+                True,
+            )
+
+        gmst, ra, dec = sky_scalars[0], sky_scalars[1], sky_scalars[2]
+        phi = ra - gmst
+        theta = jnp.float32(0.5 * math.pi) - dec
+        u_vec = jnp.array(
+            [jnp.cos(phi) * jnp.cos(theta), jnp.cos(theta) * jnp.sin(phi), -jnp.sin(theta)],
+            dtype=jnp.float32,
+        )
+        v_vec = jnp.array([-jnp.sin(phi), jnp.cos(phi), jnp.float32(0.0)], dtype=jnp.float32)
+
+        def log_density(u):
+            u32 = u.astype(jnp.float32)
+            gw_d = _gw_dens_point(u32[:n_gw])
+            c_all = chart_lo + chart_width * u32
+            c_gw = {k: c_all[i] for i, k in enumerate(gw_keys)}
+            c_kn = {k: c_all[n_gw + i] for i, k in enumerate(kn_names)}
+            psi = c_gw["psi"]
+            iota = c_gw["iota"]
+            m_vec = -u_vec * jnp.sin(psi) - v_vec * jnp.cos(psi)
+            n_vec = -u_vec * jnp.cos(psi) + v_vec * jnp.sin(psi)
+            fp = jnp.einsum(
+                "dij,ij->d", det_tensors, jnp.outer(m_vec, m_vec) - jnp.outer(n_vec, n_vec)
+            )
+            fc = jnp.einsum(
+                "dij,ij->d", det_tensors, jnp.outer(m_vec, n_vec) + jnp.outer(n_vec, m_vec)
+            )
+            cos_i = jnp.cos(iota)
+            r_net = jnp.sqrt(
+                jnp.maximum(
+                    jnp.sum(det_weights * ((fp * 0.5 * (1.0 + cos_i**2)) ** 2 + (fc * cos_i) ** 2)),
+                    jnp.float32(1e-30),
+                )
+            )
+            d_l = c_gw["d_hat"] * (c_gw["M_c"] ** jnp.float32(5.0 / 6.0)) * r_net
+            phys = {
+                "M_c": c_gw["M_c"],
+                "q": jnp.exp(c_gw["lnq"]),
+                "lambda_1": c_gw["lambda_1"],
+                "lambda_2": c_gw["lambda_2"],
+                "d_L": d_l,
+                "iota": iota,
+                **c_kn,
+            }
+            mapped = (
+                couple_extrinsic(phys, fixed_redshift=fixed_z)
+                if coupling == "extrinsic"
+                else couple_bns_ejecta(phys, fixed_redshift=fixed_z)
+            )
+            ll_kn = _eval_padded_kn_ll(kn_model, filters, mapped, em_packed)
+            # Uniform KN priors on the unit cube satisfy ln(pi_KN * V_KN) = 0 inside [0, 1].
+            return jnp.where(jnp.isfinite(gw_d) & jnp.isfinite(ll_kn), gw_d + ll_kn, -jnp.inf)
+
+        return log_density
+
+    @jax.jit
+    def _density(
+        u,
+        gw_chart,
+        gw_arrays,
+        det_tensors,
+        det_weights,
+        sky_scalars,
+        chart_lo,
+        chart_width,
+        em_packed,
+        fixed_z,
+    ):
+        ld = _make_log_density(
+            gw_chart,
+            gw_arrays,
+            det_tensors,
+            det_weights,
+            sky_scalars,
+            chart_lo,
+            chart_width,
+            em_packed,
+            fixed_z,
+        )
+        return jax.vmap(ld)(u)
+
+    @jax.jit
+    def _run(
+        rng_key,
+        u,
+        logl,
+        logx0,
+        gw_chart,
+        gw_arrays,
+        det_tensors,
+        det_weights,
+        sky_scalars,
+        chart_lo,
+        chart_width,
+        em_packed,
+        fixed_z,
+        dlogz_arr,
+    ):
+        ld = _make_log_density(
+            gw_chart,
+            gw_arrays,
+            det_tensors,
+            det_weights,
+            sky_scalars,
+            chart_lo,
+            chart_width,
+            em_packed,
+            fixed_z,
+        )
+        run_fn, _ = _sampler(
+            ld,
+            chart_stub,
+            n_live,
+            n_delete,
+            jnp.float32,
+            HEAD,
+            BLOCK,
+            N_BLOCKS,
+            None,
+            N_CANDIDATES,
+            2.0,
+            1.0,
+            N_MODES,
+            mode_mask,
+            None,
+            dlogz_arr,
+            max_iter,
+            None,
+        )
+        return run_fn(rng_key, u, logl, logx0)
+
+    pair = (_CachedJit(_run), _CachedJit(_density))
+    _JOINT_SAMPLER_CACHE[key] = pair
+    return pair
+
+
+def _get_cached_kn_latent_fns(
+    *,
+    source: str,
+    kn_model: Any,
+    filters: tuple[str, ...],
+    kn_names: tuple[str, ...],
+    n_live: int,
+    n_delete: int,
+    max_iter: int,
+) -> tuple[_CachedJit, _CachedJit]:
+    """Return cached ``(_CachedJit(run), _CachedJit(density))`` for extrinsic KN-only evidence."""
+    key = (source, filters, kn_names, int(n_live), int(n_delete), int(max_iter))
+    cached = _KN_SAMPLER_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    import types
+
+    import jax
+    import jax.numpy as jnp
+    from gwsl.latent import BLOCK, HEAD, N_BLOCKS, N_CANDIDATES, N_MODES, _sampler
+
+    try:
+        from .gw_kn_physics import couple_extrinsic
+    except ImportError:
+        from gw_kn_physics import couple_extrinsic  # shipped per-job
+
+    ndim = 2 + len(kn_names)
+    mode_mask = [1.0 if k == "iota" else 0.0 for k in ("d_L", "iota", *kn_names)]
+    chart_stub = types.SimpleNamespace(ndim=ndim)
+
+    def _make_log_density(chart_lo, chart_width, d_l_log_norm, log_vol_dl_iota, em_packed, fixed_z):
+        def log_density(u):
+            u32 = u.astype(jnp.float32)
+            c_all = chart_lo + chart_width * u32
+            d_l = c_all[0]
+            iota = c_all[1]
+            kn_c = {k: c_all[2 + i] for i, k in enumerate(kn_names)}
+            lp_dl = 2.0 * jnp.log(jnp.maximum(d_l, jnp.float32(1e-30))) - d_l_log_norm
+            lp_iota = jnp.log(jnp.maximum(jnp.float32(0.5) * jnp.sin(iota), jnp.float32(1e-30)))
+            mapped = couple_extrinsic({"d_L": d_l, "iota": iota, **kn_c}, fixed_redshift=fixed_z)
+            ll = _eval_padded_kn_ll(kn_model, filters, mapped, em_packed)
+            val = ll + lp_dl + lp_iota + log_vol_dl_iota
+            return jnp.where(jnp.isfinite(val), val, -jnp.inf)
+
+        return log_density
+
+    @jax.jit
+    def _density(u, chart_lo, chart_width, d_l_log_norm, log_vol_dl_iota, em_packed, fixed_z):
+        ld = _make_log_density(
+            chart_lo, chart_width, d_l_log_norm, log_vol_dl_iota, em_packed, fixed_z
+        )
+        return jax.vmap(ld)(u)
+
+    @jax.jit
+    def _run(
+        rng_key,
+        u,
+        logl,
+        logx0,
+        chart_lo,
+        chart_width,
+        d_l_log_norm,
+        log_vol_dl_iota,
+        em_packed,
+        fixed_z,
+        dlogz_arr,
+    ):
+        ld = _make_log_density(
+            chart_lo, chart_width, d_l_log_norm, log_vol_dl_iota, em_packed, fixed_z
+        )
+        run_fn, _ = _sampler(
+            ld,
+            chart_stub,
+            n_live,
+            n_delete,
+            jnp.float32,
+            HEAD,
+            BLOCK,
+            N_BLOCKS,
+            None,
+            N_CANDIDATES,
+            2.0,
+            1.0,
+            N_MODES,
+            mode_mask,
+            None,
+            dlogz_arr,
+            max_iter,
+            None,
+        )
+        return run_fn(rng_key, u, logl, logx0)
+
+    pair = (_CachedJit(_run), _CachedJit(_density))
+    _KN_SAMPLER_CACHE[key] = pair
+    return pair
+
+
+def _build_joint_bound_args(
+    gw_likelihood: Any,
+    gw_prior: Any,
+    joint_prior: JointPrior,
+    joint_box: dict[str, tuple[float, float]],
+    d_hat_max: float,
+    em_packed: tuple,
+    fixed_redshift: float | None,
+) -> tuple[Any, ...]:
+    """Assemble dynamic float32 JAX array arguments for the cached joint sampler."""
+    import jax.numpy as jnp
+    import numpy as np
+    from gwsl.detectors import detector
+    from gwsl.kernels.sampling import chart_array
+
+    gw_box = gw_prior.box(d_hat_max)
+    gw_chart = jnp.asarray(chart_array(gw_prior, gw_box), jnp.float32)
+    gw_arrays = tuple(jnp.asarray(a) for a in gw_likelihood.stage_arrays)
+    det_names = list(gw_prior.weights.keys())
+    det_tensors = jnp.asarray(np.stack([detector(d).tensor for d in det_names]), dtype=jnp.float32)
+    det_weights = jnp.asarray([float(gw_prior.weights[d]) for d in det_names], dtype=jnp.float32)
+    sky_scalars = jnp.asarray(
+        [float(gw_prior.gmst), float(gw_prior.prior.ra), float(gw_prior.prior.dec)],
+        dtype=jnp.float32,
+    )
+    chart_lo = jnp.asarray([joint_box[k][0] for k in joint_prior.sampled], dtype=jnp.float32)
+    chart_width = jnp.asarray(
+        [joint_box[k][1] - joint_box[k][0] for k in joint_prior.sampled], dtype=jnp.float32
+    )
+    fixed_z = jnp.asarray(float(fixed_redshift or 0.0), dtype=jnp.float32)
+    return (
+        gw_chart,
+        gw_arrays,
+        det_tensors,
+        det_weights,
+        sky_scalars,
+        chart_lo,
+        chart_width,
+        em_packed,
+        fixed_z,
+    )
+
+
 def run_joint_pe(
     gw_likelihood: Any,
     gw_prior: Any,
@@ -627,11 +1175,16 @@ def run_joint_pe(
     n_live: int = 1024,
     n_delete: int = 512,
     dlogz: float = 0.2,
+    max_iter: int = 1000,
     d_hat_max: float = 2000.0,
     seed: int = 1,
     single_precision: bool = True,
     compute_bayes_factor: bool = True,
     log: Callable | None = print,
+    _kn_model: Any = None,
+    _kn_source: str | None = None,
+    _filters: tuple[str, ...] | None = None,
+    _em_packed: tuple | None = None,
 ) -> dict[str, Any]:
     """Run joint GW+KN nested sampling and optional GW-only/KN-only evidence runs."""
     import jax.numpy as jnp
@@ -653,6 +1206,150 @@ def run_joint_pe(
         gw_likelihood, kn_likelihood, couple_fn=couple_fn, kn_x64=not single_precision
     )
 
+    use_cached_latent = (
+        sampler == "latent"
+        and single_precision
+        and hasattr(gw_likelihood, "stage_arrays")
+        and _kn_model is not None
+        and _filters is not None
+        and _em_packed is not None
+    )
+
+    if use_cached_latent:
+        from gwsl.de import nested_run
+        from gwsl.kernels.library import register
+        from gwsl.kernels.sampling import (
+            _static,
+        )
+        from gwsl.kernels.sampling import (
+            latent_nested_sampling as compiled_gw_latent_ns,
+        )
+
+        register()
+        joint_box = joint_prior.box(d_hat_max)
+        gw_target = f"{gw_likelihood.prefix}_density"
+        gw_static_attrs = _static(gw_likelihood.stage_attributes)
+        run_jit, dens_jit = _get_cached_joint_latent_fns(
+            source=str(_kn_source or "kn"),
+            kn_model=_kn_model,
+            filters=tuple(_filters),
+            coupling=coupling,
+            gw_keys=tuple(gw_prior.sampled),
+            kn_names=tuple(p.name for p in kn_priors),
+            n_live=n_live,
+            n_delete=n_delete,
+            max_iter=max_iter,
+            gw_target=gw_target,
+            gw_static_attrs=gw_static_attrs,
+        )
+        bound = _build_joint_bound_args(
+            gw_likelihood, gw_prior, joint_prior, joint_box, d_hat_max, _em_packed, fixed_redshift
+        )
+        dlogz_arr = jnp.asarray(float(dlogz), jnp.float32)
+
+        def _make_joint(_ld, _chart):
+            return (run_jit, (*bound, dlogz_arr), {}), (dens_jit, bound, {})
+
+        joint_res = nested_run(
+            _make_joint,
+            joint_like,
+            joint_prior,
+            joint_box,
+            n_live,
+            n_delete,
+            seed,
+            dlogz,
+            max_iter,
+            jnp.float32,
+            False,
+            log,
+            {"sampler": "latent slice, cached joint", "coupling": coupling},
+        )
+
+        gw_res = kn_res = None
+        if compute_bayes_factor:
+            gw_box = gw_prior.box(d_hat_max)
+            gw_res = compiled_gw_latent_ns(
+                gw_likelihood,
+                gw_prior,
+                gw_box,
+                n_live=n_live,
+                n_delete=n_delete,
+                mode_keys=["iota"],
+                mirrors=False,
+                seed=seed,
+                dlogz=dlogz,
+                max_iter=max_iter,
+                log=log,
+            )
+            if coupling == "extrinsic":
+                d_l_bounds = getattr(getattr(gw_prior, "prior", gw_prior), "bounds").d_L
+                kn_prior = KNOnlyPrior(d_l_bounds, kn_priors)
+                kn_box = kn_prior.box()
+                kn_run_jit, kn_dens_jit = _get_cached_kn_latent_fns(
+                    source=str(_kn_source or "kn"),
+                    kn_model=_kn_model,
+                    filters=tuple(_filters),
+                    kn_names=tuple(p.name for p in kn_priors),
+                    n_live=n_live,
+                    n_delete=n_delete,
+                    max_iter=max_iter,
+                )
+                kn_lo = jnp.asarray([kn_box[k][0] for k in kn_prior.sampled], jnp.float32)
+                kn_width = jnp.asarray(
+                    [kn_box[k][1] - kn_box[k][0] for k in kn_prior.sampled], jnp.float32
+                )
+                d_l_log_norm = jnp.asarray(kn_prior._log_norm_d_l, jnp.float32)
+                log_vol_dl_iota = jnp.asarray(
+                    math.log((d_l_bounds[1] - d_l_bounds[0]) * math.pi), jnp.float32
+                )
+                fixed_z_arr = jnp.asarray(float(fixed_redshift or 0.0), jnp.float32)
+                kn_bound = (kn_lo, kn_width, d_l_log_norm, log_vol_dl_iota, _em_packed, fixed_z_arr)
+
+                def _make_kn(_ld, _chart):
+                    return (kn_run_jit, (*kn_bound, dlogz_arr), {}), (kn_dens_jit, kn_bound, {})
+
+                kn_res = nested_run(
+                    _make_kn,
+                    lambda p: joint_like._eval_kn(p, jnp.float32),
+                    kn_prior,
+                    kn_box,
+                    n_live,
+                    n_delete,
+                    seed,
+                    dlogz,
+                    max_iter,
+                    jnp.float32,
+                    False,
+                    log,
+                    {"sampler": "latent slice, cached kn"},
+                )
+            else:
+                from gwsl.latent import latent_nested_sampling
+
+                kn_res = latent_nested_sampling(
+                    lambda p: joint_like._eval_kn(p, jnp.float32),
+                    joint_prior,
+                    joint_box,
+                    n_live=n_live,
+                    n_delete=n_delete,
+                    mode_keys=["iota"],
+                    mirrors=False,
+                    seed=seed,
+                    dlogz=dlogz,
+                    max_iter=max_iter,
+                    dtype=jnp.float32,
+                    double_density=True,
+                    log=log,
+                )
+
+        return {
+            "joint": joint_res,
+            "gw_only": gw_res,
+            "kn_only": kn_res,
+            "couple_fn": couple_fn,
+        }
+
     def _run_one(like, prior, box, mode_keys):
         if sampler == "latent":
             from gwsl.latent import latent_nested_sampling
@@ -668,6 +1365,7 @@ def run_joint_pe(
                 mirrors=False,
                 seed=seed,
                 dlogz=dlogz,
+                max_iter=max_iter,
                 dtype=dtype,
                 double_density=single_precision,
                 log=log,
@@ -720,12 +1418,13 @@ def run_from_skyportal_inputs(
     resource_id: str = "obj",
     seed: int = 1,
     _gw_data: dict[str, Any] | None = None,
+    _batch_filters: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """Run joint GW+KN PE from a SkyPortal analysis payload."""
     import jax
+    import jax.numpy as jnp
     import numpy as np
     from fiesta.inference.likelihood import EMLikelihood
-    from fiesta.models import FluxSurrogate
     from fiesta.utils import load_event_data
 
     try:
@@ -775,17 +1474,25 @@ def run_from_skyportal_inputs(
         z_val = float(params["redshift"])
         fixed_z = z_val if z_val > 0 else None
 
-    em_data = load_event_data(str(data_path))
-    filters = list(em_data.keys())
+    em_data = fiesta_bridge._drop_unsupported_filters(load_event_data(str(data_path)))
+    data_filters = tuple(sorted(em_data.keys()))
+    if not data_filters:
+        return {
+            "status": "failure",
+            "message": "No filters supported by fiesta.",
+            "source": source,
+            "n_detections": 0,
+        }
+    model_filters = (
+        tuple(sorted(set(_batch_filters) | set(data_filters))) if _batch_filters else data_filters
+    )
     single_precision = _truthy(params.get("single_precision", True))
     enable_x64 = _enable_x64_ctx()
     # Keep FIESTA surrogate and filter bandpass grids in FP32 so GPU runs use FP32 pipes.
+    kn_model = _get_surrogate(
+        source, model_filters, params.get("surrogate_dir"), single_precision=single_precision
+    )
     with enable_x64(not single_precision):
-        kn_model = FluxSurrogate(
-            name=source,
-            filters=filters,
-            directory=params.get("surrogate_dir"),
-        )
         kn_like = EMLikelihood(
             kn_model,
             em_data,
@@ -793,6 +1500,15 @@ def run_from_skyportal_inputs(
             data_tmin=float(params["tmin"]),
             data_tmax=float(params["tmax"]),
             error_budget=float(params["error_budget"]),
+        )
+        em_packed = _pack_em_data(
+            em_data,
+            model_filters,
+            trigger_mjd=trigger_mjd,
+            tmin=float(params["tmin"]),
+            tmax=float(params["tmax"]),
+            error_budget=float(params["error_budget"]),
+            dtype=jnp.float32 if single_precision else jnp.float64,
         )
 
     kn_priors = (
@@ -814,6 +1530,10 @@ def run_from_skyportal_inputs(
         seed=int(params.get("seed", seed)),
         single_precision=single_precision,
         compute_bayes_factor=_truthy(params.get("compute_bayes_factor", True)),
+        _kn_model=kn_model,
+        _kn_source=source,
+        _filters=model_filters,
+        _em_packed=em_packed,
     )
     joint = run_out["joint"]
     gw_only = run_out["gw_only"]
@@ -858,7 +1578,7 @@ def run_from_skyportal_inputs(
                         kn_post[mk].append(float(mapped[mk]))
             fixed_overlay = {"redshift": fixed_z or 0.0}
             model_lightcurve = fiesta_bridge._fiesta_model_lightcurve(
-                kn_model, kn_post, fixed_overlay, filters, trigger_mjd, n_samples=50
+                kn_model, kn_post, fixed_overlay, list(data_filters), trigger_mjd, n_samples=50
             )
     except Exception as e:  # noqa: BLE001 — overlay is best-effort
         print(f"gw_kn_bridge: lightcurve overlay failed: {e}", file=sys.stderr)
@@ -934,6 +1654,35 @@ def run_batch_from_skyportal_inputs(
     outdir.mkdir(parents=True, exist_ok=True)
 
     gw_data = _load_gw_fd(params, outdir)
+
+    # Compute the union of filters across all batch candidates so every candidate
+    # shares one FluxSurrogate and one compiled XLA executable.
+    batch_filters: tuple[str, ...] | None = None
+    try:
+        from fiesta.utils import load_event_data
+
+        try:
+            from services.lightcurves import fiesta_bridge
+        except ImportError:
+            import fiesta_bridge  # shipped per-job
+
+        all_filts: set[str] = set()
+        for idx, cand in enumerate(candidates):
+            if not cand.get("photometry"):
+                continue
+            p_dir = outdir / f"_probe_{idx}"
+            p_dir.mkdir(parents=True, exist_ok=True)
+            dp, _, _, _ = fiesta_bridge._write_data_file(
+                {"photometry": cand["photometry"], "analysis_parameters": params}, p_dir
+            )
+            all_filts.update(
+                fiesta_bridge._drop_unsupported_filters(load_event_data(str(dp))).keys()
+            )
+        if all_filts:
+            batch_filters = tuple(sorted(all_filts))
+    except Exception:  # noqa: BLE001 — optional optimization; fall back to per-candidate filters
+        batch_filters = None
+
     entries: list[dict[str, Any]] = []
     for idx, cand in enumerate(candidates):
         rid = str(cand.get("resource_id") or f"cand_{idx}")
@@ -951,9 +1700,15 @@ def run_batch_from_skyportal_inputs(
             "analysis_parameters": c_params,
         }
         try:
-            res = run_from_skyportal_inputs(
-                sub_payload, outdir=c_dir, resource_id=rid, seed=seed, _gw_data=gw_data
-            )
+            run_kwargs: dict[str, Any] = {
+                "outdir": c_dir,
+                "resource_id": rid,
+                "seed": seed,
+                "_gw_data": gw_data,
+            }
+            if batch_filters is not None:
+                run_kwargs["_batch_filters"] = batch_filters
+            res = run_from_skyportal_inputs(sub_payload, **run_kwargs)
             entry = {
                 "resource_id": rid,
                 "status": res.get("status", "failure"),
@@ -1018,13 +1773,15 @@ def prewarm_jax_cache(
     coupling: str = "extrinsic",
     n_live: int = 1024,
     n_delete: int = 512,
+    max_iter: int = 1000,
     single_precision: bool = True,
 ) -> Path:
     """Populate a persistent ``JAX_COMPILATION_CACHE_DIR`` for ``gw_kn`` GPU jobs.
 
-    Compiles the ``gwsl.latent`` nested-sampling loop (1 iteration on synthetic
-    128 s H1+L1+V1 data + 2-point photometry) so subsequent OSG jobs shipping
-    ``cfg['jax_cache_dir']`` skip the ~90-180 s cold XLA compilation.
+    Compiles (via ``.lower().compile()`` without running sampling iterations) the
+    exact production dynamic-argument joint and KN-only ``gwsl.latent`` loops on
+    standard 128 s H1+L1+V1 shapes so subsequent OSG jobs hit the on-disk XLA cache
+    and never raise ``IterationLimit``.
     """
     import os
 
@@ -1035,22 +1792,27 @@ def prewarm_jax_cache(
     import jax
     import jax.numpy as jnp
     import numpy as np
-    from fiesta.inference.likelihood import EMLikelihood
-    from fiesta.models import FluxSurrogate
     from gwsl.coordinates import SamplingCoordinates, linear_free_shift, network_weights
     from gwsl.data import FrequencyData
     from gwsl.detectors import detector, response, sidereal_time
     from gwsl.injections import design_psd
     from gwsl.kernels.aligned import binned_likelihood as compiled_binned_likelihood
-    from gwsl.latent import latent_nested_sampling
+    from gwsl.kernels.library import register
+    from gwsl.kernels.sampling import _static
     from gwsl.prior import PUBLISHED, TidalPrior
+    from jax.experimental.compilation_cache import compilation_cache as _cc
 
     try:
-        from .gw_kn_physics import couple_bns_ejecta, couple_extrinsic, gps_to_mjd
+        from .gw_kn_physics import gps_to_mjd
     except ImportError:
-        from gw_kn_physics import couple_bns_ejecta, couple_extrinsic, gps_to_mjd  # shipped per-job
+        from gw_kn_physics import gps_to_mjd  # shipped per-job
 
+    if hasattr(_cc, "reset_cache"):
+        _cc.reset_cache()
+    _cc.set_cache_dir(str(cache_path))
     jax.config.update("jax_compilation_cache_dir", str(cache_path))
+    jax.config.update("jax_persistent_cache_min_compile_time_secs", 0.0)
+    register()
 
     trigger_gps = 1187008882.43
     duration = 128.0
@@ -1098,14 +1860,23 @@ def prewarm_jax_cache(
     shift = linear_free_shift(**gw_like.linear_free, waveform="IMRPhenomD_NRTidalv2", f_ref=20.0)
     coords = SamplingCoordinates(prior, weights, gmst, shift)
 
-    band_list = list(filters or ["ps1::g", "ps1::r", "ps1::i", "ps1::z"])
+    band_tuple = tuple(sorted(filters or ["ps1::g", "ps1::r", "ps1::i", "ps1::z"]))
     t_mjd = gps_to_mjd(trigger_gps)
-    em_data = {b: np.array([[t_mjd + 1.0, 18.0, 0.1], [t_mjd + 2.0, 18.8, 0.1]]) for b in band_list}
+    em_data = {
+        b: np.array([[t_mjd + 1.0, 18.0, 0.1], [t_mjd + 2.0, 18.8, 0.1]]) for b in band_tuple
+    }
+    kn_model = _get_surrogate(source, band_tuple, surrogate_dir, single_precision=single_precision)
     enable_x64 = _enable_x64_ctx()
+    dtype = jnp.float32 if single_precision else jnp.float64
     with enable_x64(not single_precision):
-        kn_model = FluxSurrogate(name=source, filters=band_list, directory=surrogate_dir)
-        kn_like = EMLikelihood(
-            kn_model, em_data, trigger_time=t_mjd, data_tmin=0.3, data_tmax=10.0, error_budget=0.75
+        em_packed = _pack_em_data(
+            em_data,
+            band_tuple,
+            trigger_mjd=t_mjd,
+            tmin=0.3,
+            tmax=10.0,
+            error_budget=0.75,
+            dtype=dtype,
         )
 
     kn_priors = (
@@ -1113,23 +1884,72 @@ def prewarm_jax_cache(
         if coupling == "extrinsic"
         else DEFAULT_BU2026_COUPLED_PRIORS
     )
-    couple_fn = couple_extrinsic if coupling == "extrinsic" else couple_bns_ejecta
     joint_prior = JointPrior(coords, kn_priors)
-    joint_like = JointLikelihood(gw_like, kn_like, couple_fn=couple_fn, kn_x64=not single_precision)
-    dtype = jnp.float32 if single_precision else jnp.float64
-    latent_nested_sampling(
-        joint_like,
-        joint_prior,
-        joint_prior.box(2000.0),
+    joint_box = joint_prior.box(2000.0)
+    gw_target = f"{gw_like.prefix}_density"
+    gw_static_attrs = _static(gw_like.stage_attributes)
+    run_jit, dens_jit = _get_cached_joint_latent_fns(
+        source=source,
+        kn_model=kn_model,
+        filters=band_tuple,
+        coupling=coupling,
+        gw_keys=tuple(coords.sampled),
+        kn_names=tuple(p.name for p in kn_priors),
         n_live=n_live,
         n_delete=n_delete,
-        mode_keys=["iota"],
-        mirrors=False,
-        seed=1,
-        dlogz=1e9,
-        max_iter=1,
-        dtype=dtype,
-        double_density=single_precision,
-        log=None,
+        max_iter=max_iter,
+        gw_target=gw_target,
+        gw_static_attrs=gw_static_attrs,
     )
+    bound = _build_joint_bound_args(
+        gw_like, coords, joint_prior, joint_box, 2000.0, em_packed, fixed_redshift=None
+    )
+    dlogz_arr = jnp.asarray(float(DEFAULTS["dlogz"]), dtype)
+    d_joint = len(joint_prior.sampled)
+    with enable_x64(not single_precision):
+        key_run = jax.random.key(1)
+        u_init = jnp.zeros((4 * n_live, d_joint), dtype)
+        dens_jit.lower(u_init, *bound).compile()
+        run_jit.lower(
+            key_run,
+            u_init[:n_live],
+            jnp.zeros(n_live, dtype),
+            jnp.zeros((), dtype),
+            *bound,
+            dlogz_arr,
+        ).compile()
+
+        if coupling == "extrinsic":
+            d_l_bounds = pub["bounds"].d_L
+            kn_prior = KNOnlyPrior(d_l_bounds, kn_priors)
+            kn_box = kn_prior.box()
+            kn_run_jit, kn_dens_jit = _get_cached_kn_latent_fns(
+                source=source,
+                kn_model=kn_model,
+                filters=band_tuple,
+                kn_names=tuple(p.name for p in kn_priors),
+                n_live=n_live,
+                n_delete=n_delete,
+                max_iter=max_iter,
+            )
+            kn_lo = jnp.asarray([kn_box[k][0] for k in kn_prior.sampled], dtype)
+            kn_width = jnp.asarray([kn_box[k][1] - kn_box[k][0] for k in kn_prior.sampled], dtype)
+            d_l_log_norm = jnp.asarray(kn_prior._log_norm_d_l, dtype)
+            log_vol_dl_iota = jnp.asarray(
+                math.log((d_l_bounds[1] - d_l_bounds[0]) * math.pi), dtype
+            )
+            fixed_z_arr = jnp.asarray(0.0, dtype)
+            kn_bound = (kn_lo, kn_width, d_l_log_norm, log_vol_dl_iota, em_packed, fixed_z_arr)
+            d_kn = len(kn_prior.sampled)
+            u_kn = jnp.zeros((4 * n_live, d_kn), dtype)
+            kn_dens_jit.lower(u_kn, *kn_bound).compile()
+            kn_run_jit.lower(
+                key_run,
+                u_kn[:n_live],
+                jnp.zeros(n_live, dtype),
+                jnp.zeros((), dtype),
+                *kn_bound,
+                dlogz_arr,
+            ).compile()
+
     return cache_path
